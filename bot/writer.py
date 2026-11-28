@@ -1,6 +1,6 @@
 """写作引擎：阶段3 疯狂创作 + 阶段4 自动校验（后台线程，事件推送）；v0.6 增并行章节创作（总架构+工作池）"""
 from typing import Optional
-import hashlib, json, os, re, datetime, threading, queue, time, inspect
+import hashlib, json, os, re, datetime, threading, queue, time, inspect, sys
 from . import (workflow, skill, continuity, llm, versions, steps, purity, journal,
                express, delivery_gate, lexicon_ledger, checkup, final_review, book_health,
                chapter_identity, prompts_store)
@@ -39,6 +39,26 @@ def _set_book_running(key, on=True):
             _RUNNING_BOOKS.add(key)
         else:
             _RUNNING_BOOKS.discard(key)
+
+
+def inflight_books() -> list[str]:
+    """v5.9.1：当前确有创作/改写任务在跑的作品 key（重启、自更新前的拦截依据）。
+
+    登记「在跑」但登记线程已死的视为残留，不算在途（判据同 registry_selfcheck）；
+    没登记线程对象的保守算在途——宁可多拦一次（调用方留 force 口子）。"""
+    with _RUNNING_LOCK:
+        ks = set(_RUNNING_BOOKS)
+    for k in list(ks):
+        th = _RUNNING_THREADS.get(k)
+        if th is not None and not th.is_alive():
+            ks.discard(k)
+    for reg in (_RW_PROGRESS, _PARA_RW_PROGRESS):
+        for k, p in (reg or {}).items():
+            if isinstance(p, dict) and p.get("running"):
+                ks.add(k)
+    with _PIPELINE_LOCK:
+        ks.update(k for k, n in _PIPELINE_COUNT.items() if n)
+    return sorted(k for k in ks if k)
 
 
 def registry_selfcheck(key, proj=None) -> bool:
@@ -928,22 +948,44 @@ def _load_rename_map() -> dict:
         c = _RENAME_MAP_CACHE
         if c.get("mtime") == mt and isinstance(c.get("map"), dict):
             return c["map"]
+        if mt is None:               # 文件不存在 = 合法的空表
+            c["mtime"], c["map"], c["bad"] = None, {}, ""
+            return c["map"]
         try:
-            d = json.load(open(RENAME_MAP_FILE, encoding="utf-8"))
-            m = d if isinstance(d, dict) else {}
-        except Exception:
-            m = {}
-        c["mtime"], c["map"] = mt, m
-        return m
+            with open(RENAME_MAP_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            if not isinstance(d, dict):
+                raise ValueError("顶层不是对象")
+        except Exception as e:
+            # v5.9.1：读失败不能当成空表——record_rename 是读改写，拿空表写回会把
+            # 全部旧书名别名抹掉（改名过的旧书变成「项目不存在」并触发幽灵重建）。
+            # mtime 照常推进（坏文件不改就不会每次调用都重读），map 保留上一份好的，
+            # 记下 bad 让 record_rename 知道这次不能基于它覆盖写。
+            c["mtime"], c["bad"] = mt, str(e)
+            c.setdefault("map", {})
+            return c["map"]
+        c["mtime"], c["map"], c["bad"] = mt, d, ""
+        return d
 
 def record_rename(old_key: str, new_key: str):
     """目录改名后记录别名；旧 key 的所有请求自动跳到新 key（避免「项目不存在」与幽灵重建）。"""
     if not old_key or not new_key or old_key == new_key:
         return
     with _RENAME_MAP_LOCK:
-        m = _load_rename_map()
+        m = dict(_load_rename_map())
+        if _RENAME_MAP_CACHE.get("bad"):
+            # v5.9.1：映射表已损坏——原文件挪到一旁留证，从只含本次改名的新表起步，
+            # 绝不拿「读失败回退的空表」覆盖掉损坏文件。
+            bak = f"{RENAME_MAP_FILE}.corrupt-{int(time.time())}"
+            try:
+                os.replace(RENAME_MAP_FILE, bak)
+            except OSError:
+                pass
+            print(f"[writer] 改名映射表损坏，已另存 {os.path.basename(bak)}，别名表重建", file=sys.stderr, flush=True)
+            m = {}
         m[old_key] = new_key
         atomic_write_json(RENAME_MAP_FILE, m)
+        _RENAME_MAP_CACHE.update(bad="")
     rename_pipeline(old_key, new_key)
     try:
         from . import livejob as _lj

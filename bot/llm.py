@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from .paths import DATA_ROOT
 import httpx
 from . import providers
-from .safeio import atomic_write_json, safe_join
+from .safeio import atomic_write_json, atomic_write_text, safe_join
 
 
 def _local_base(base_url: str) -> bool:
@@ -179,9 +179,10 @@ def _trace_call(**rec) -> None:
             with open(_TRACE_FILE, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
             if os.path.getsize(_TRACE_FILE) > 2_000_000:
-                lines = open(_TRACE_FILE, encoding="utf-8").read().splitlines()[-3000:]
-                with open(_TRACE_FILE, "w", encoding="utf-8") as f:
-                    f.write("\n".join(lines) + "\n")
+                # v5.9.1：截断走原子写——以 "w" 覆写时若进程被杀/多进程并写会留下半个文件
+                with open(_TRACE_FILE, encoding="utf-8") as f:
+                    lines = f.read().splitlines()[-3000:]
+                atomic_write_text(_TRACE_FILE, "\n".join(lines) + "\n")
     except Exception:
         pass
 

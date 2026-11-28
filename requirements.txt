@@ -1,6 +1,9 @@
-fastapi>=0.110
-uvicorn>=0.29
-httpx>=0.27
-python-docx>=1.1
-pypdf>=4.0
-python-multipart>=0.0.9
+# 依赖带上限（v5.9.1）：此前只有下限，新装环境拿到的版本可能和测试过的差好几个小版本
+# （本机实测 fastapi 0.117 / starlette 0.48，远高于下限 0.110）。0.x 的库小版本即可能
+# 破坏兼容，上限卡在「已验证的下一个次版本」之前；升级依赖时同步放宽这里并跑全量测试。
+fastapi>=0.110,<0.118
+uvicorn>=0.29,<0.35
+httpx>=0.27,<0.29
+python-docx>=1.1,<2.0
+pypdf>=4.0,<6.0
+python-multipart>=0.0.9,<0.1

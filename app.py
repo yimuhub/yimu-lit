@@ -3430,10 +3430,16 @@ _UPDATE_SYNC = [
 ]
 
 @app.post("/api/self-update")
-def api_self_update():
+def api_self_update(payload: dict | None = None):
     """一键自更新：下载 GitHub 最新 release 源码 → 白名单覆盖 → 返回需重启。
     v4.28.0：桌面版（PyInstaller 冻结包）源码覆盖无效——改走 overlay 更新：
-    下载新版代码包解压到数据目录 runtime 层，重启进程即从新代码启动（v4.29.0）。"""
+    下载新版代码包解压到数据目录 runtime 层，重启进程即从新代码启动（v4.29.0）。
+    v5.9.1：有作品正在创作/改写时拒绝（覆盖代码会打断在途线程），busy 列出书名；
+    force=true 可强行更新（调用方须先让用户确认）。"""
+    _busy = writer.inflight_books()
+    if _busy and not _force(payload):
+        return JSONResponse({"error": f"有 {_busy[0] if len(_busy) == 1 else len(_busy)} 部作品正在创作，更新会中断它们。请先暂停并等线程收尾，或选择「仍然更新」。",
+                             "code": "busy", "busy": _busy}, status_code=409)
     if os.environ.get("YIMU_DESKTOP") == "1" or getattr(sys, "frozen", False):
         from bot import updater as _upd
         res = _upd.desktop_update()
@@ -3482,6 +3488,23 @@ def api_self_update():
             if not names:
                 return JSONResponse({"error": "压缩包为空"}, status_code=502)
             top = names[0].split("/")[0] + "/"
+            # v5.9.1：动盘之前先校验每一个将落盘的路径——条目名带 .. 或绝对路径时
+            # os.path.join 会写到安装目录之外（zip-slip）。任何一条越界即整体拒绝，
+            # 此时备份都还没做，原版本分毫未动。
+            _root_real = os.path.realpath(root)
+            _total = 0
+            for item in _UPDATE_SYNC:
+                for n in names:
+                    if not n.startswith(top + item + "/") or n.endswith("/"):
+                        continue
+                    info = zf.getinfo(n)
+                    _total += max(0, info.file_size)
+                    _t = os.path.realpath(os.path.join(root, n[len(top):]))
+                    if os.path.commonpath([_root_real, _t]) != _root_real:
+                        return JSONResponse(
+                            {"error": f"更新包路径越界，已拒绝安装（{n[len(top):][:120]}）"}, status_code=502)
+            if _total > 512 * 1024 * 1024:
+                return JSONResponse({"error": "更新包解压后体量异常，已拒绝安装"}, status_code=502)
             # 先备份当前版本的关键源码（可回滚）
             os.makedirs(backup_dir, exist_ok=True)
             for item in _UPDATE_SYNC:
@@ -3522,10 +3545,50 @@ def api_self_update():
             "msg": f"已更新 v{local} → v{new_version}（覆盖 {replaced} 项），需重启服务生效"}
 
 
+def _force(payload) -> bool:
+    """v5.9.1：重启/自更新的「仍然执行」开关（请求体 force=true）。"""
+    return bool((payload or {}).get("force"))
+
+
+def _original_server_args() -> tuple[str, list[str]]:
+    """v5.9.1：重启要沿用本次进程的启动参数，返回 (host, 透传给新进程的 reload 参数)。
+
+    host 取自本进程命令行里的 --host（run.py 与 Dockerfile 的 CMD 都是
+    `uvicorn app:app --host X --port N`，-m 方式下 sys.argv 即 uvicorn 的参数）；
+    命令行没有时退回环境变量 YIMU_HOST，再退回容器内 0.0.0.0 / 本机 127.0.0.1。
+    此前重启写死 127.0.0.1：Docker 里原本监听 0.0.0.0，点一次重启端口映射就失效；
+    局域网部署重启后其他设备连不上。"""
+    argv = sys.argv[1:]
+    host, reload_args = "", []
+    valued = {"--reload-dir", "--reload-include", "--reload-exclude", "--reload-delay"}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--host" and i + 1 < len(argv):
+            host = argv[i + 1]
+        elif a.startswith("--host="):
+            host = a.split("=", 1)[1]
+        elif a == "--reload" or a in valued:
+            reload_args.append(a)
+            if a in valued and i + 1 < len(argv):
+                i += 1
+                reload_args.append(argv[i])
+        i += 1
+    if not host:
+        host = os.environ.get("YIMU_HOST") or ("0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1")
+    return host, reload_args
+
+
 @app.post("/api/restart")
-def api_restart(request: Request):
+def api_restart(request: Request, payload: dict | None = None):
     """重启服务（自更新后调用）。v4.15.18：-m uvicorn 方式（脚本路径方式会遮蔽标准库）+ 端口取自当前请求。
-    v4.29.0：桌面版（冻结包/overlay）→ 重启整个应用进程（新进程带 YIMU_OVERLAY 加载新代码）。"""
+    v4.29.0：桌面版（冻结包/overlay）→ 重启整个应用进程（新进程带 YIMU_OVERLAY 加载新代码）。
+    v5.9.1：有作品在创作时拒绝（写作线程是 daemon 线程，进程一退正在生成的章节就断了），
+    force=true 强行重启；新进程沿用原始 --host 与 --reload 参数。"""
+    _busy = writer.inflight_books()
+    if _busy and not _force(payload):
+        return JSONResponse({"error": f"有 {_busy[0] if len(_busy) == 1 else len(_busy)} 部作品正在创作，重启会中断它们。请先暂停并等线程收尾，或选择「仍然重启」。",
+                             "code": "busy", "busy": _busy}, status_code=409)
     if os.environ.get("YIMU_DESKTOP") == "1" or getattr(sys, "frozen", False):
         from bot import updater as _upd
         syslog_mod.log_event("system", "桌面应用重启", {}, "自动更新后重启桌面进程")
@@ -3533,8 +3596,9 @@ def api_restart(request: Request):
         return {"ok": True, "msg": "应用正在重启，窗口将自动恢复；稍后自动刷新页面"}
     import sys as _sys, subprocess as _sp
     _port = request.url.port or int(os.environ.get("NOVEL_BOT_PORT") or 46821)
-    syslog_mod.log_event("system", "重启服务", {"port": _port}, "手动重启服务")
-    _uv = [ _sys.executable, "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(_port) ]
+    _host, _reload = _original_server_args()
+    syslog_mod.log_event("system", "重启服务", {"port": _port, "host": _host, "reload": bool(_reload)}, "手动重启服务")
+    _uv = [ _sys.executable, "-m", "uvicorn", "app:app", "--host", _host, "--port", str(_port), *_reload ]
     # v4.15.18：新进程延迟 2.5 秒再绑定端口——旧进程 timer 0.6s 后退出，避免 address in use 竞争
     if _sys.platform == "win32":
         _sp.Popen(_uv, cwd=ROOT, creationflags=_sp.CREATE_NEW_PROCESS_GROUP | _sp.DETACHED_PROCESS)
@@ -3542,6 +3606,15 @@ def api_restart(request: Request):
         _sh = [ "/bin/bash", "-c", f"sleep 2.5; exec {' '.join(_uv)}" ]
         _sp.Popen(_sh, cwd=ROOT, start_new_session=True,
                   stdout=open(os.path.join(ROOT, "nb46831.log"), "ab"), stderr=_sp.STDOUT)
+    if _reload:
+        # --reload 模式下我们是 uvicorn 监督进程的 worker：只退 worker 监督进程不会拉起新的
+        # （它只在文件变更时重启），必须把监督进程一起换掉，否则留一个空壳占着。
+        _ppid = os.getppid()
+        if _ppid > 1:
+            try:
+                os.kill(_ppid, 15)
+            except OSError:
+                pass
     threading.Timer(0.6, lambda: os._exit(0)).start()
     return {"ok": True, "msg": "服务正在重启，约 5 秒后自动恢复；页面稍后自动刷新"}
 

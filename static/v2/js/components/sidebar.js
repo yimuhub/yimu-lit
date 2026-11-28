@@ -580,8 +580,24 @@ export function renderSidebar(container, ctx) {
               /* v4.15.17：一键升级——弹窗确认后自动拉取并重启 */
               const doUpgrade = async () => {
                 verNum.textContent = '升级中…';
+                let up = null;
                 try {
-                  const up = await api.selfUpdate();
+                  try {
+                    up = await api.selfUpdate();
+                  } catch (e) {
+                    /* v5.9.1：有作品正在创作时服务端拒绝（409/busy）——让用户选：等一等，
+                       或仍然升级（会中断正在生成的章节；已完成的章节不受影响，重启后可「继续」） */
+                    if (!e || e.status !== 409 || !e.payload || e.payload.code !== 'busy') throw e;
+                    const go = await confirmDialog({
+                      title: '有作品正在创作',
+                      message: `${e.message || ''}\n\n仍然升级会中断正在生成的章节，已完成的章节不受影响，重启后可点「继续」接着写。`,
+                      confirmText: '仍然升级',
+                      cancelText: '稍后再说'
+                    });
+                    if (!go) { verNum.textContent = `v${local} → v${latest}`; return; }
+                    verNum.textContent = '升级中…';
+                    up = await api.selfUpdate({ force: true });
+                  }
                   if (up && up.updated) {
                     verNum.textContent = `v${up.to}`;
                     toast(`已更新到 v${up.to}，服务正在重启…`, { tone: 'success', duration: 8000 });

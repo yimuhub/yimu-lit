@@ -592,7 +592,7 @@ export const api = {
   expressToggle: (key, on) => request('/api/express-toggle', jsonBody({ key, on })),
   bookAgents: (key) => request('/api/book-agents', { query: { key } }),
   setBookAgents: (payload) => request('/api/book-agents', jsonBody(payload)),
-  selfUpdate: () => request('/api/self-update', { ...jsonBody({}), timeout: 180000 }),
+  selfUpdate: (opts = {}) => request('/api/self-update', { ...jsonBody(opts && opts.force ? { force: true } : {}), timeout: 180000 }),
   branchBook: (key, chapter) => request('/api/branch', { ...jsonBody({ key, chapter }), timeout: 60000 }),
   chapterNamesBackfill: (key) => request('/api/chapter-names/backfill', { ...jsonBody({ key }), timeout: 20000 }),
   bookSkills: (key) => request('/api/book-skills', { query: { key } }),
