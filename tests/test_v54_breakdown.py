@@ -508,7 +508,7 @@ class TestStorage:
 
     def test_list_and_delete(self, bddir):
         a = _mk_project(bddir, BOOK, "甲")
-        b = _mk_project(bddir, BOOK, "乙")
+        _mk_project(bddir, BOOK, "乙")
         items = bd.list_projects()
         assert {x["title"] for x in items} == {"甲", "乙"}
         assert bd.delete_project(a["id"])["ok"]

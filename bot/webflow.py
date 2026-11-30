@@ -363,10 +363,11 @@ def api_flow_expand(payload: dict):
     cfg = {}
     if p.get("key"):
         try:
-            _plan = writer._plan_of(_project_dir(str(p.get("key"))))[2]
-            cfg = (_plan or {}).get("config") or {}
-        except Exception:
-            cfg = {}
+            cfg = writer._book_cfg(str(p.get("key")))
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="作品不存在或已被删除") from None
+        except ValueError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
     try:
         items = expand_items(text, kind, count, cfg=cfg)
     except HTTPException:

@@ -143,7 +143,8 @@ global.fetch = async (url, init = {}) => {
   }
   if (method === 'POST' && bare.endsWith('/api/global-model')) {
     lastGlobalModelPost = body || {};
-    return jsonResp({ ok: true, provider_id: body.provider_id || '', model: body.model || '' });
+    return jsonResp({ ok: true, provider_id: body.provider_id || '', model: body.model || '',
+                       default_provider: body.provider_id || '' });
   }
   if (method === 'GET' && bare.endsWith('/api/status')) {
     return jsonResp({ ...statusFixture });
@@ -361,6 +362,8 @@ check('无书成功不写书级绑定端点', lastBookModelPost === null || !cal
     && c.body.provider_id === 'prov_a'));
 check('无书 toast「全局默认模型已设为」',
       await until(() => toastTexts().slice(tG).some((t) => t.includes('全局默认模型已设为'))));
+check('全局默认设置后 store 默认槽立即更新',
+      await until(() => store().models.default_provider === 'prov_a'));
 
 /* 严格绑定失效：保留 model_bound=true + model_unavailable=true，绝不伪装全局默认。 */
 statusFixture = {
@@ -423,6 +426,12 @@ const recentPayload = session.buildStreamPayload({ text: '继续' }, {
 });
 check('session 最近有效选择优先于全局默认',
       recentPayload.provider_id === 'prov_a' && recentPayload.model === 'model-a2');
+const unboundBookPayload = session.buildStreamPayload({ text: '继续' }, {
+  ...unboundState, currentKey: 'old-book', work: { model_bound: false },
+  ui: { medium: 'novel', providerId: 'prov_a', model: 'model-a2' }
+});
+check('session 未绑定的既有作品使用全局默认，最近选择不跨书泄漏',
+      unboundBookPayload.provider_id === 'prov_a' && unboundBookPayload.model === 'model-a1');
 const boundPayload = session.buildStreamPayload({ text: '继续', medium: 'novel' }, {
   ...unboundState, currentKey: 'k1', work: { model_bound: true, model: 'book-only' },
   ui: { medium: 'novel', providerId: 'prov_a', model: 'model-a2' }
@@ -449,7 +458,7 @@ check('app.js 顶栏签名含书级绑定值（绑定变化即重绘）',
 check('app.js 右栏签名复用暂停/状态/绑定不可用签名',
       appSrc.includes('workStatusSig(state.work)'));
 check('app.js 解绑成功立即清理选择，不依赖异步状态响应',
-      /async unbindBookModel\(\)[\s\S]{0,700}?clearModelChoice\(\);[\s\S]{0,300}?return true;/.test(appSrc));
+      /async unbindBookModel\(\)[\s\S]{0,1600}?clearModelChoice\(\);[\s\S]{0,1600}?return true;/.test(appSrc));
 const wizardSrc = read('static/v2/js/views/wizard.js');
 check('向导创建载荷使用统一模型选择，缺最近选择时带全局文本默认',
       wizardSrc.includes('resolveModelChoice()')
@@ -475,6 +484,11 @@ check('topbar.js 乐观 toast 已移除（成败由端点结果决定）',
       !topbarSrc.includes("toast(`已切换到"));
 const prefsSrc = read('static/v2/js/core/prefs.js');
 check('prefs.js 持久化 providerId/model', prefsSrc.includes('providerId') && prefsSrc.includes('persistModelChoice'));
+const settingsCss = read('static/v2/css/settings.css');
+check('供应商分区 hidden 不被 display:flex 覆盖', /\.pe-section\[hidden\]\s*\{\s*display:\s*none/.test(settingsCss));
+const sidebarSrc = read('static/v2/js/components/sidebar.js');
+check('自更新成功后调用重启接口，并有独立 upgrading 锁',
+      sidebarSrc.includes('await api.restart()') && sidebarSrc.includes("row.dataset.upgrading === 'true'"));
 
 /* ---------------------------------------------------------------- 收尾 */
 console.log(failed ? `\n❌ ${failed} 项未通过` : '\n✅ 全部通过');

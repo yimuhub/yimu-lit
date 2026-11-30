@@ -4,7 +4,7 @@ import hashlib, json, os, re, datetime, threading, queue, time, inspect, sys
 from . import (workflow, skill, continuity, llm, versions, steps, purity, journal,
                express, delivery_gate, lexicon_ledger, checkup, final_review, book_health,
                chapter_identity, prompts_store)
-from .safeio import atomic_write_json, atomic_write_text, path_lock, safe_join
+from .safeio import atomic_write_json, atomic_write_text, path_lock, safe_join, tail_lines
 
 from .paths import DATA_ROOT as ROOT, DATA_ROOT as DATA_ROOT_N
 PROJECTS_DIR = os.path.join(ROOT, "projects")
@@ -41,6 +41,21 @@ def _set_book_running(key, on=True):
             _RUNNING_BOOKS.discard(key)
 
 
+def register_inflight(key: str, thread: threading.Thread) -> None:
+    with _RUNNING_LOCK:
+        _RUNNING_BOOKS.add(str(key))
+        _RUNNING_THREADS[str(key)] = thread
+
+
+def release_inflight(key: str, thread: threading.Thread) -> None:
+    """只释放仍属于自己的运行位，避免旧任务收尾误清新任务。"""
+    with _RUNNING_LOCK:
+        k = str(key)
+        if _RUNNING_THREADS.get(k) is thread:
+            _RUNNING_THREADS.pop(k, None)
+            _RUNNING_BOOKS.discard(k)
+
+
 def inflight_books() -> list[str]:
     """v5.9.1：当前确有创作/改写任务在跑的作品 key（重启、自更新前的拦截依据）。
 
@@ -50,7 +65,7 @@ def inflight_books() -> list[str]:
         ks = set(_RUNNING_BOOKS)
     for k in list(ks):
         th = _RUNNING_THREADS.get(k)
-        if th is not None and not th.is_alive():
+        if th is not None and getattr(th, "ident", None) is not None and not th.is_alive():
             ks.discard(k)
     for reg in (_RW_PROGRESS, _PARA_RW_PROGRESS):
         for k, p in (reg or {}).items():
@@ -943,7 +958,7 @@ def _load_rename_map() -> dict:
     with _RENAME_MAP_LOCK:
         try:
             mt = os.path.getmtime(RENAME_MAP_FILE)
-        except OSError:
+        except FileNotFoundError:
             mt = None
         c = _RENAME_MAP_CACHE
         if c.get("mtime") == mt and isinstance(c.get("map"), dict):
@@ -956,16 +971,26 @@ def _load_rename_map() -> dict:
                 d = json.load(f)
             if not isinstance(d, dict):
                 raise ValueError("顶层不是对象")
-        except Exception as e:
-            # v5.9.1：读失败不能当成空表——record_rename 是读改写，拿空表写回会把
-            # 全部旧书名别名抹掉（改名过的旧书变成「项目不存在」并触发幽灵重建）。
-            # mtime 照常推进（坏文件不改就不会每次调用都重读），map 保留上一份好的，
-            # 记下 bad 让 record_rename 知道这次不能基于它覆盖写。
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as e:
+            # 仅内容损坏走留证重建；权限/瞬时 I/O 失败必须向上传递，不能当空表覆盖。
             c["mtime"], c["bad"] = mt, str(e)
             c.setdefault("map", {})
             return c["map"]
         c["mtime"], c["map"], c["bad"] = mt, d, ""
         return d
+
+
+def _resolve_map_key(mapping: dict, key: str) -> str:
+    seen = set()
+    current = key
+    while current in mapping and current not in seen:
+        seen.add(current)
+        nxt = mapping.get(current)
+        if not isinstance(nxt, str) or not nxt or nxt == current:
+            break
+        current = nxt
+    return current
+
 
 def record_rename(old_key: str, new_key: str):
     """目录改名后记录别名；旧 key 的所有请求自动跳到新 key（避免「项目不存在」与幽灵重建）。"""
@@ -974,18 +999,19 @@ def record_rename(old_key: str, new_key: str):
     with _RENAME_MAP_LOCK:
         m = dict(_load_rename_map())
         if _RENAME_MAP_CACHE.get("bad"):
-            # v5.9.1：映射表已损坏——原文件挪到一旁留证，从只含本次改名的新表起步，
-            # 绝不拿「读失败回退的空表」覆盖掉损坏文件。
             bak = f"{RENAME_MAP_FILE}.corrupt-{int(time.time())}"
-            try:
-                os.replace(RENAME_MAP_FILE, bak)
-            except OSError:
-                pass
+            os.replace(RENAME_MAP_FILE, bak)
             print(f"[writer] 改名映射表损坏，已另存 {os.path.basename(bak)}，别名表重建", file=sys.stderr, flush=True)
             m = {}
-        m[old_key] = new_key
+        final_new = _resolve_map_key(m, new_key)
+        for alias, target in list(m.items()):
+            if target == old_key or alias == old_key:
+                m[alias] = final_new
+        m[old_key] = final_new
+        if new_key != final_new:
+            m[new_key] = final_new
         atomic_write_json(RENAME_MAP_FILE, m)
-        _RENAME_MAP_CACHE.update(bad="")
+        _RENAME_MAP_CACHE.update(mtime=os.path.getmtime(RENAME_MAP_FILE), map=m, bad="")
     rename_pipeline(old_key, new_key)
     try:
         from . import livejob as _lj
@@ -994,9 +1020,8 @@ def record_rename(old_key: str, new_key: str):
         pass
 
 def resolve_key(key: str) -> str:
-    """解析别名（一层跳转即可——改名链会写成直达）。解析不到返回原 key。"""
-    m = _load_rename_map()
-    return m.get(key, key)
+    """解析完整别名链并防止环；解析不到返回原 key。"""
+    return _resolve_map_key(_load_rename_map(), key)
 
 
 def _row_sig(d) -> str:
@@ -1020,37 +1045,28 @@ def _merge_ghost_history(old_dir: str, new_dir: str) -> list:
     merged = []
     if not old_dir or not new_dir or os.path.realpath(old_dir) == os.path.realpath(new_dir):
         return merged
-    for fn in ("chat_log.jsonl", "创作事件.jsonl"):
-        src = os.path.join(old_dir, fn)
-        if not os.path.exists(src):
-            continue
-        try:
+    with path_lock(new_dir):
+        for fn in ("chat_log.jsonl", "创作事件.jsonl"):
+            src = os.path.join(old_dir, fn)
+            if not os.path.exists(src):
+                continue
+            # 任一读取/解析失败都必须向上抛：调用方只有确认历史完整合并后才能删旧目录。
             with open(src, encoding="utf-8") as f:
                 src_rows = [json.loads(x) for x in f.read().splitlines() if x.strip()]
-        except Exception:
-            continue
-        if not src_rows:
-            continue
-        dst = os.path.join(new_dir, fn)
-        dst_rows = []
-        if os.path.exists(dst):
-            try:
+            if not src_rows:
+                continue
+            dst = os.path.join(new_dir, fn)
+            dst_rows = []
+            if os.path.exists(dst):
                 with open(dst, encoding="utf-8") as f:
                     dst_rows = [json.loads(x) for x in f.read().splitlines() if x.strip()]
-            except Exception:
-                dst_rows = []
-        seen = {_row_sig(x) for x in dst_rows}
-        add = [x for x in src_rows if _row_sig(x) not in seen]
-        if not add:
+            seen = {_row_sig(x) for x in dst_rows}
+            add = [x for x in src_rows if _row_sig(x) not in seen]
+            if add:
+                # 整表原子替换，避免追加中途失败留下半行，导致下次合并永久卡住。
+                rows = [json.dumps(x, ensure_ascii=False) for x in (*dst_rows, *add)]
+                atomic_write_text(dst, "\n".join(rows) + "\n")
             merged.append(fn)
-            continue
-        try:
-            with open(dst, "a", encoding="utf-8") as f:
-                for x in add:
-                    f.write(json.dumps(x, ensure_ascii=False) + "\n")
-            merged.append(fn)
-        except Exception:
-            continue
     return merged
 
 
@@ -1097,9 +1113,14 @@ def sweep_rename_zombies() -> list:
                 # 只在这里有机会回家，直接 rmtree 会把它一起删掉。
                 try:
                     _merge_ghost_history(old_dir, new_dir)
-                except Exception:
-                    pass
-                _shutil.rmtree(old_dir, ignore_errors=True)
+                except Exception as e:
+                    print(f"[writer] 保留幻影目录 {old_key}：历史合并失败（{e}）", file=sys.stderr, flush=True)
+                    continue
+                try:
+                    _shutil.rmtree(old_dir)
+                except Exception as e:
+                    print(f"[writer] 幻影目录 {old_key} 删除失败：{e}", file=sys.stderr, flush=True)
+                    continue
                 removed.append(old_key)
             else:
                 quarantine = os.path.join(PROJECTS_DIR, f".zombie-{old_key}")
@@ -3874,6 +3895,463 @@ def _clear_craft_blocks(proj, no):
         pass
 
 
+def _prepare_chapter_contract(proj, ctx, no, bk):
+    """写前契约与章卡自愈；返回 False 表示本章应标失败跳过。"""
+    try:
+        from . import story_kernel as _v5
+        if _v5.enabled(proj):
+            _v5_pre = _v5.preflight(proj, ctx.get("longform_card") or {}, no, ctx.get("cfg"))
+            ctx["v5_preflight"] = _v5_pre
+            if _v5_pre.get("blocks"):
+                if _gate_legacy_exempt(proj, no):
+                    ctx["v5_preflight_downgraded"] = True
+                    proj.log(f"⚠️ 第{no}章按既有 legacy 放行记录继续写作；写后闸门照常追责")
+                else:
+                    _msg = "；".join(f"[{f['code']}] {f['message']}" for f in _v5_pre["blocks"][:4])
+                    proj.log(f"⛔ 第{no}章 v5 写前契约未通过：{_msg}")
+                    _evt(bk, "writer", phase="warn", title="v5 写前契约未通过，进入章卡自愈",
+                         output=_msg[:220], chapter=no)
+                    _heal = card_gate_selfheal(proj, no, ctx.get("cfg"), _v5_pre.get("blocks"),
+                                               card=ctx.get("longform_card") or {})
+                    ctx["v5_gate_selfheal"] = {k: _heal.get(k) for k in
+                                               ("ok", "degraded", "via", "rounds", "blocks")}
+                    if _heal.get("ok"):
+                        ctx["longform_card"] = _heal.get("card") or ctx.get("longform_card") or {}
+                        if _heal.get("degraded"):
+                            ctx["v5_preflight_downgraded"] = True
+                            proj.log(f"⚠️ 第{no}章章卡降级放行（legacy），继续写作；写后闸门照常追责")
+                        else:
+                            proj.log(f"🧭 第{no}章章卡闸门自愈通过（{_heal.get('via')}），继续写作")
+                    else:
+                        with proj.lock:
+                            _pl0 = proj.plan() or {}
+                            for _c0 in _pl0.get("chapters") or []:
+                                if _c0.get("chapterNumber") == no:
+                                    _c0["status"] = "failed"
+                                    _c0["v5Blocks"] = _v5_pre["blocks"][:8]
+                            proj.save_plan(_pl0)
+                        return False
+            if _v5_pre.get("directives"):
+                ctx["v5_directives"] = _v5_pre["directives"]
+    except Exception as _e:
+        proj.log(f"⚠️ v5 写前闸门异常（不阻断）：{_e}")
+    return True
+
+
+def _enrich_chapter_context(proj, ctx, plan, no, min_words):
+    """注入本书级约束、近期钩子与即时指令，返回 (极速模式, 禁词)。"""
+    expr = express.on(ctx.get("cfg") or {})
+    current_plan = proj.plan() or {}
+    meta = current_plan.get("meta") or {}
+    banned = _world_banned_terms(plan)
+    if banned:
+        ctx["world_banned"] = banned
+    try:
+        done_units = sum(1 for c in current_plan.get("chapters", [])
+                         if c.get("status") == "completed")
+        lex = lexicon_ledger.banned_block(proj.path, units_done=done_units)
+        if lex:
+            ctx["lexicon_note"] = lex
+            proj.log("📖 " + lex.strip().splitlines()[1][:100])
+    except Exception:
+        pass
+    try:
+        drift = str(meta.get("drift_guidance") or "").strip()
+        if drift:
+            ctx["drift_guidance"] = drift
+    except Exception:
+        pass
+    try:
+        fill_plan = meta.get("fill_plan") or []
+        live = [f for f in fill_plan if isinstance(f, dict) and f.get("pit") and not f.get("filled_in")]
+        if live:
+            ctx["fill_plan"] = live[:6]
+    except Exception:
+        pass
+    try:
+        fp = os.path.join(proj.path, "21-章摘要.jsonl")
+        hooks = []
+        if os.path.exists(fp):
+            for line in tail_lines(fp, 5):
+                try:
+                    d = json.loads(line)
+                    q = d.get("quality_signals") or {}
+                    hooks.append({"n": d.get("n"),
+                                  "hook_type": q.get("hook_type") or "",
+                                  "emotion": q.get("emotion") or "",
+                                  "tension": q.get("tension")})
+                except Exception:
+                    continue
+        ctx["recent_hooks"] = hooks[-5:]
+    except Exception:
+        pass
+    ctx["min_words_target"] = int(min_words * (1.0 if expr else 1.1))
+    note = _pop_queue_note(proj, no)
+    if note:
+        ctx["queue_note"] = note
+        proj.log(f"📌 第{no}章注入读者即时指令：「{note[:30]}」")
+    return expr, banned
+
+
+def _check_chapter_craft(proj, ctx, body, no):
+    """工艺硬伤自愈与事实回查；返回可能已自愈的正文。"""
+    try:
+        from . import craft_check as craft
+        cfg = ctx.get("cfg") or {}
+        findings = craft.check_chapter(body, n=no, cfg=cfg)
+        blocks = [x for x in findings if x.get("severity") == "block"]
+        if blocks:
+            cleaned, applied = craft.autofix(body, blocks)
+            if applied:
+                body = cleaned
+                proj.log(f"🧹 第{no}章工艺自愈：{'、'.join(applied)}")
+                findings = craft.check_chapter(body, n=no, cfg=cfg)
+                blocks = [x for x in findings if x.get("severity") == "block"]
+        try:
+            from . import factcard as facts
+            failed = facts.validate(ctx.get("factcard") or {}, body, no)
+            blocks += [{"gate": x["code"], "layer": "A", "severity": "block",
+                        "chapter": no, "message": x["message"], "evidence": x["evidence"]}
+                       for x in failed if x.get("level") == "block"]
+        except Exception:
+            pass
+        if blocks:
+            proj.log(f"⚠️ 第{no}章仍有 {len(blocks)} 项硬伤："
+                     + "；".join(str(x.get("message"))[:44] for x in blocks[:3]))
+            _record_craft_blocks(proj, no, blocks)
+        else:
+            _clear_craft_blocks(proj, no)
+    except Exception:
+        pass
+    return body
+
+
+def _recent_chapter_openings(proj, no):
+    openings = []
+    for chapter in sorted((proj.plan() or {}).get("chapters") or [],
+                          key=lambda x: x.get("chapterNumber") or 0):
+        if chapter.get("chapterNumber") == no or chapter.get("status") != "completed":
+            continue
+        path = _chapter_file_path(proj, chapter)
+        if path and os.path.exists(path):
+            openings.append(_clean_chapter_text(open(path, encoding="utf-8").read())[:300])
+        if len(openings) >= 3:
+            break
+    return openings
+
+
+def _rewrite_chapter_purity(proj, ctx, body, ch, no, bk, banned, recent_opens, from_draft):
+    """落盘前三查；命中且非草稿续写时回灌一次，仍失败则保留原稿。"""
+    purity_text = purity.chapter_body(body)
+    blocks = delivery_gate.chapter_purity_blocks(purity_text, title=ch["title"], chapter_no=no,
+                                                 banned_terms=banned,
+                                                 allowed_latin=latin_allowlist(proj))
+    if not blocks or from_draft:
+        return body
+    proj.log(f"🚨 第{no}章落盘预检命中 {', '.join(f['code'] for f in blocks)}（{blocks[0]['name']}），带指令回灌重写…")
+    _evt(bk, "writer", phase="warn", title="落盘前三查命中，回灌重写",
+         output="；".join(f"{f['code']} {f['detail'][:48]}" for f in blocks), chapter=no)
+    rewrite_ctx = dict(ctx)
+    if recent_opens:
+        rewrite_ctx["ban_openings"] = recent_opens
+    rewrite_ctx["delivery_directives"] = delivery_gate.rewrite_directives(blocks)
+    rewritten = _strip_generated_heading(
+        purity.sanitize_chapter(_strip_chatter(workflow.write_chapter(rewrite_ctx))))
+    remaining = delivery_gate.chapter_purity_blocks(purity.chapter_body(rewritten),
+                                                    title=ch["title"], chapter_no=no,
+                                                    banned_terms=banned,
+                                                    allowed_latin=latin_allowlist(proj))
+    if not remaining:
+        body = rewritten
+        proj.log(f"✅ 第{no}章重写后落盘预检通过")
+    else:
+        proj.log(f"⚠️ 第{no}章重写后仍命中 {', '.join(f['code'] for f in remaining)}，"
+                 "保留原稿并标记人工复核（导出闸会拦截）")
+        _evt(bk, "writer", phase="warn", title="落盘前三查未清除，标记人工复核",
+             output=f"{remaining[0]['code']} {remaining[0]['detail'][:48]}", chapter=no)
+    return body
+
+
+def _previous_chapter_text(proj, no):
+    try:
+        candidates = [c for c in (proj.plan() or {}).get("chapters") or []
+                      if c.get("chapterNumber") != no and c.get("status") == "completed"
+                      and (c.get("chapterNumber") or 0) < (no or 0)]
+        if candidates:
+            chapter = max(candidates, key=lambda x: x.get("chapterNumber") or 0)
+            path = _chapter_file_path(proj, chapter)
+            if path and os.path.exists(path):
+                return _clean_chapter_text(open(path, encoding="utf-8").read())
+    except Exception:
+        pass
+    return ""
+
+
+def _rewrite_chapter_recap(proj, ctx, body, no, bk, recent_opens, from_draft):
+    previous = _previous_chapter_text(proj, no)
+    overlap = 0.0 if from_draft else _prev_body_overlap(body, previous)
+    if overlap <= 0.55 or not previous:
+        return body
+    proj.log(f"🚨 第{no}章章首与上一章正文大面积重合（{overlap:.2f}），判定复述前情，自动重写…")
+    _evt(bk, "writer", phase="warn", title="复述前情检测命中，回灌重写",
+         output=f"章首与上一章相似度 {overlap:.2f}", chapter=no)
+    rewrite_ctx = dict(ctx)
+    if recent_opens:
+        rewrite_ctx["ban_openings"] = recent_opens
+    rewrite_ctx["ban_openings"] = (rewrite_ctx.get("ban_openings") or []) + [previous[:300]]
+    rewritten = _strip_generated_heading(
+        purity.sanitize_chapter(_strip_chatter(workflow.write_chapter(rewrite_ctx))))
+    if _prev_body_overlap(rewritten, previous) <= 0.55:
+        body = rewritten
+        proj.log(f"✅ 第{no}章重写后复述前情检测通过")
+    else:
+        proj.log(f"⚠️ 第{no}章重写后仍与上一章高度重合（{overlap:.2f}），保留并标记人工复核")
+        _evt(bk, "writer", phase="warn", title="复述前情未清除，标记人工复核",
+             output=f"相似度 {overlap:.2f}", chapter=no)
+    return body
+
+
+def _ensure_chapter_length(proj, ch, body, ctx, no, min_words, max_retries, expr, fp):
+    """字数保障：优先末尾续写，扩写结果劣于当前时丢弃。"""
+    from bot import wordguard
+    cn_len = wordguard.cn_len
+    word_floor = int(min_words * (express.WORD_FLOOR_RATIO if expr else 0.9))
+    soft_floor = word_floor if expr else int(min_words * 0.7)
+    rounds = 0 if expr else max_retries
+    words, ok, i = 0, False, 0
+    for i in range(rounds + 1):
+        draft = f"# 第{no:02d}章 {ch['title']}\n\n{body}"
+        saved = book_health.save_chapter(proj, no, draft, kind="draft",
+                                         target=min_words, snapshot=False)
+        if not saved.get("ok"):
+            proj.log(f"⛔ 第{no}章初稿被门禁拒绝（{saved.get('reason')}），本轮不写盘")
+            ch["status"] = "failed"
+            break
+        ok, words = skill.check_words(fp, word_floor)
+        if ok:
+            _clear_draft(proj, no)
+            break
+        prev_len = cn_len(body)
+        last_round = (i == max_retries)
+        pct = f"{words * 100 // min_words}%" if min_words else "?"
+        if not last_round and words >= soft_floor:
+            need = max(300, word_floor - words + 150)
+            proj.log(f"⚠️ 第{no}章 {words} 字（标准的 {pct}，验收线 {word_floor}），末尾轻量续写补足约 {need} 字…")
+            _evt(os.path.basename(proj.path), "writer", phase="warn", title="字数未达 90% 线，轻量续写补足",
+                 output=f"{words} 字（{pct}），续写约 {need} 字", chapter=no)
+            cont = purity.strip_fragment(workflow.continue_chapter(body, ctx, need_words=need))
+            cont_len = cn_len(cont)
+            if cont_len >= 120:
+                body = body.rstrip() + "\n\n" + cont
+                _save_draft(proj, no, body)
+                proj.log(f"➕ 续写拼接 {cont_len} 字（拼接后约 {prev_len + cont_len} 字）")
+            else:
+                proj.log(f"⚠️ 续写返回 {cont_len} 字（过短），保留原稿交由验收阶段处理")
+            continue
+        if last_round:
+            need = max(600, word_floor - words + 200)
+            proj.log(f"⚠️ 第{no}章仅 {words} 字（标准的 {pct}，验收线 {word_floor}），末轮从结尾续写补足约 {need} 字…")
+            _evt(os.path.basename(proj.path), "writer", phase="warn", title="字数不足，末轮续写补足",
+                 output=f"{words} 字，续写约 {need} 字", chapter=no)
+            cont = purity.strip_fragment(workflow.continue_chapter(body, ctx, need_words=need))
+            cont_len = cn_len(cont)
+            if cont_len >= 120:
+                body = body.rstrip() + "\n\n" + cont
+                _save_draft(proj, no, body)
+                proj.log(f"➕ 续写拼接 {cont_len} 字（拼接后约 {prev_len + cont_len} 字）")
+            else:
+                proj.log(f"⚠️ 续写返回 {cont_len} 字（过短），保留原稿交由验收阶段处理")
+            if expr:
+                draft = f"# 第{no:02d}章 {ch['title']}\n\n{body}"
+                saved = book_health.save_chapter(proj, no, draft, kind="draft",
+                                                 target=min_words, snapshot=False)
+                if saved.get("ok"):
+                    ok, words = skill.check_words(fp, word_floor)
+                else:
+                    proj.log(f"⛔ 第{no}章续写终稿被门禁拒绝（{saved.get('reason')}），本章按失败处理")
+                    ch["status"] = "failed"
+            continue
+        proj.log(f"⚠️ 第{no}章仅 {words} 字（不足标准的 70%），按 content-expansion.md 扩写（第{i+1}轮）")
+        _evt(os.path.basename(proj.path), "writer", phase="warn", title=f"字数不足标准的70%，扩写第{i+1}轮",
+             output=f"{words} 字，少于软线 {soft_floor}", chapter=no)
+        expanded = _strip_chatter(workflow.expand_chapter(body, ctx, min_words=min_words, current_words=prev_len))
+        new_len = cn_len(expanded)
+        if new_len < max(prev_len, int(min_words * 0.8)):
+            proj.log(f"⚠️ 扩充结果仅 {new_len} 字（劣于当前 {prev_len}），本轮结果已丢弃")
+            _evt(os.path.basename(proj.path), "writer", phase="warn", title="扩写结果劣于当前，丢弃",
+                 output=f"{new_len} 字，劣于当前 {prev_len}", chapter=no)
+            continue
+        body = expanded
+        _save_draft(proj, no, body)
+    return body, ok, words, i
+
+
+def _update_chapter_metadata(proj, ch, ctx, no, fp):
+    """章节摘要、设定词典、线索账本与修复计划回收。"""
+    summary = ""
+    try:
+        meta = workflow.chapter_meta(_strip_chatter(open(fp, encoding="utf-8").read())[:9000], ctx)
+        summary = meta.get("summary", "")
+        with open(os.path.join(proj.path, "01-大纲.md"), "a", encoding="utf-8") as f:
+            f.write(f"\n### 第{no:02d}章 摘要\n{summary}\n")
+            for term in (meta.get("new_terms") or [])[:10]:
+                f.write(f"- 设定：{term.get('name','')}（已知：{term.get('known','')}，真相：{term.get('truth','')}，揭示：待定）\n")
+        continuity_path = os.path.join(proj.path, "11-章节摘要.md")
+        if os.path.exists(continuity_path):
+            with open(continuity_path, "a", encoding="utf-8") as f:
+                f.write(f"\n## 第{no:02d}章 {ch['title']}\n- 摘要：{summary}\n"
+                        "- 未解决连贯性问题：（本章写后自检，若有则填写，否则「无」）\n")
+        clues_path = os.path.join(proj.path, "10-线索账本.md")
+        if os.path.exists(clues_path):
+            with open(clues_path, "a", encoding="utf-8") as f:
+                f.write(f"\n_第{no:02d}章后新增/强化线索（登记，控制数量）：_\n")
+                for term in (meta.get("new_terms") or [])[:5]:
+                    f.write(f"- 线索：{term.get('name','')}（已知：{term.get('known','')}，真相：{term.get('truth','')}）→ 需计划兑现\n")
+    except Exception as e:
+        proj.log(f"⚠️ 第{no}章元数据提取失败：{e}")
+        summary = ""
+    return summary
+
+
+def _run_chapter_stage_checkup(proj, no):
+    if not no or not str(no).isdigit() or int(no) % 10:
+        return
+    try:
+        rows = []
+        for chapter in sorted((proj.plan() or {}).get("chapters") or [],
+                              key=lambda x: x.get("chapterNumber") or 0):
+            if chapter.get("chapterNumber") == no or chapter.get("status") != "completed":
+                continue
+            path = _chapter_file_path(proj, chapter)
+            if path and os.path.exists(path):
+                rows.append({"n": chapter.get("chapterNumber"),
+                             "title": chapter.get("title") or "",
+                             "text": _clean_chapter_text(open(path, encoding="utf-8").read())})
+            if len(rows) >= 10:
+                break
+        if rows:
+            checkup.stage_checkup(proj, rows, kind="novel")
+        try:
+            from . import story_kernel as kernel
+            if kernel.enabled(proj):
+                result = kernel.structure_check(proj, upto=no)
+                if result.get("issues"):
+                    severe = [x for x in result["issues"] if x.get("level") == "block"]
+                    message = "；".join(str(x.get("message")) for x in result["issues"][:4])
+                    proj.log(("🚨 v5 结构体检：" if severe else "⚠️ v5 结构提醒：") + message)
+        except Exception:
+            pass
+    except Exception as e:
+        proj.log(f"⚠️ 阶段体检失败（不影响创作）：{e}")
+
+
+def _run_chapter_post_gate(proj, ctx, no, fp, body, bk):
+    try:
+        from . import story_kernel as kernel
+        if kernel.enabled(proj):
+            final_text = open(fp, encoding="utf-8").read() if os.path.exists(fp) else body
+            result = kernel.post_gate(proj, no, final_text, ctx.get("longform_card") or {}, ctx.get("cfg"))
+            if result.get("blocks"):
+                _record_craft_blocks(proj, no, result["blocks"])
+                message = "；".join(f"[{f['code']}] {f['message']}" for f in result["blocks"][:4])
+                proj.log(f"⛔ 第{no}章 v5 章后闸门未通过：{message}")
+                _evt(bk, "writer", phase="warn", title="v5 章后闸门未通过，本章标记失败",
+                     output=message[:220], chapter=no)
+                return True
+            if result.get("warns"):
+                proj.log("⚠️ v5 章后提醒：" + "；".join(
+                    f"[{f['code']}] {f['message']}" for f in result["warns"][:3]))
+    except Exception as e:
+        proj.log(f"⚠️ v5 章后闸门异常（不阻断）：{e}")
+    return False
+
+
+def _run_chapter_quality(proj, no, fp, expr, ok, bk, words):
+    if expr:
+        proj.log(f"⚡ 极速模式：第{no}章跳过去味与逐章评分（只保留摘要与连续性索引）")
+        _evt(bk, "writer", phase="done", title=f"第{no}章完成（极速模式：不评分、不重写）",
+             output=f"{words} 字", chapter=no)
+        return
+    if not ok:
+        return
+    try:
+        cfg = (proj.plan() or {}).get("config") or {}
+        body = open(fp, encoding="utf-8").read()
+        result = workflow.deslop_chapter(body, {"cfg": cfg}, key=bk, chapter_no=no)
+        cleaned = purity.sanitize_chapter(result.get("cleaned") or "") if result.get("cleaned") else ""
+        if cleaned and cleaned.strip() and cleaned != body:
+            saved = book_health.save_chapter(proj, no, cleaned, label="去味前",
+                                             kind="deslop", orig=body)
+            if saved.get("ok"):
+                proj.log(f"🧹 第{no}章 deslop 定点去味 {len(result.get('findings') or [])} 处")
+            else:
+                proj.log(f"↩️ 第{no}章去味稿被门禁拦下（{saved.get('reason')}），保留原稿")
+    except Exception as e:
+        proj.log(f"⚠️ 第{no}章去味失败（不阻断）：{e}")
+    try:
+        from . import agents as agents_mod
+        reviewer_off = "reviewer" in agents_mod.disabled_agents()
+    except Exception:
+        reviewer_off = False
+    if reviewer_off:
+        proj.log(f"⏭️ 审稿人岗位已停用：第{no}章跳过逐章评分/自动重写")
+    elif _cfg_defaults().get("chapter_quality", True):
+        try:
+            defaults = _cfg_defaults()
+            proj.log(f"📊 第{no}章逐章评分（低于 {_EARLY_REWRITE_LINE} 分立即局部重写，"
+                     f"60–{final_review.POLICY['defer']} 分留到全书终审再判，最多 {defaults.get('max_ch_rounds', 2)} 轮）…")
+            score = _auto_rewrite_chapter(proj, no, skip_deslop=True,
+                                          pass_line=_EARLY_REWRITE_LINE,
+                                          max_rounds=int(defaults.get("max_ch_rounds", 2)))
+            status = ((proj.plan().get("meta") or {}).get("chapter_scores", {}).get(str(no), {}).get("status"))
+            proj.log(f"📊 第{no}章 {score if score is not None else '?'} 分（{status}）")
+        except Exception as e:
+            proj.log(f"⚠️ 第{no}章逐章评分失败（不阻断）：{e}")
+
+
+def _finish_chapter_bookkeeping(proj, ch, ctx, plan, no, fp, expr, bk, words, soft_ok, started_at):
+    _index_chapter_continuity(proj, ch, ctx.get("cfg"))
+    try:
+        from bot import audit
+        audit.maybe_auto(bk, no)
+    except Exception:
+        pass
+    try:
+        evolution_cfg = (_cfg_defaults().get("skill_evolution") or {})
+        if evolution_cfg.get("auto_propose", True) and no > 0 and no % 25 == 0:
+            import threading as th
+
+            def propose():
+                try:
+                    from bot import skill_evo
+                    result = skill_evo.auto_upgrade("novel", cfg=plan.get("config") or {})
+                    if isinstance(result, dict) and result.get("ok") and result.get("action") == "promoted":
+                        proj.log(f"🧬 写作技能已自动升级（第 {no} 章节点，评测 delta={result.get('delta')}）——新技能注入后续写作")
+                    elif isinstance(result, dict) and result.get("ok") and result.get("action") == "rejected":
+                        proj.log(f"🧬 进化候选未达标已自动驳回（delta={result.get('delta')}），继续收集数据")
+                    elif isinstance(result, dict) and result.get("error"):
+                        proj.log(f"🧬 进化未触发：{result.get('error')}")
+                except Exception as e:
+                    proj.log(f"🧬 进化升级失败（不阻断）：{e}")
+
+            th.Thread(target=propose, daemon=True).start()
+    except Exception:
+        pass
+    if not expr:
+        _maybe_backflow_titles(proj, no)
+    try:
+        from bot.v2api import _save_chat_msg
+        final_score = ((proj.plan().get("meta") or {}).get("chapter_scores") or {}).get(str(no), {}).get("score")
+        _save_chat_msg(proj, "assistant", _clean_chapter_text(open(fp, encoding="utf-8").read()),
+                       {"type": "chapter", "no": no, "title": ch.get("title") or f"第{no}章",
+                        "words": words, "quality": final_score,
+                        "tokens": llm.book_chapter_tokens(bk, no),
+                        "completedAt": started_at if soft_ok else ""})
+    except Exception:
+        pass
+    llm.set_chapter(None)
+
+
 def _write_chapter(proj, ch, min_words, max_retries):
     no = ch["chapterNumber"]
     proj.log(f"✍️ 开始第{no}章「{ch['title']}」")
@@ -3902,46 +4380,8 @@ def _write_chapter(proj, ch, min_words, max_retries):
     # v5.0：写前契约闸门——事实源/章卡不完整，先自愈再决定写不写。
     # v5.5.1：拒收不再直接弃章——自动进入章卡闸门自愈闭环（确定性补全 → LLM 定向
     # 修补[拒绝原因回喂] → 两轮仍不过降级放行 legacy），绝不因章卡卡死停止整批。
-    try:
-        from . import story_kernel as _v5
-        if _v5.enabled(proj):
-            _v5_pre = _v5.preflight(proj, ctx.get("longform_card") or {}, no, ctx.get("cfg"))
-            ctx["v5_preflight"] = _v5_pre
-            if _v5_pre.get("blocks"):
-                if _gate_legacy_exempt(proj, no):
-                    # 已有降级放行登记（v5-闸门降级.json）：不再重复自愈，按 legacy 继续写
-                    ctx["v5_preflight_downgraded"] = True
-                    proj.log(f"⚠️ 第{no}章按既有 legacy 放行记录继续写作；写后闸门照常追责")
-                else:
-                    _msg = "；".join(f"[{f['code']}] {f['message']}" for f in _v5_pre["blocks"][:4])
-                    proj.log(f"⛔ 第{no}章 v5 写前契约未通过：{_msg}")
-                    _evt(_bk, "writer", phase="warn", title="v5 写前契约未通过，进入章卡自愈",
-                         output=_msg[:220], chapter=no)
-                    _heal = card_gate_selfheal(proj, no, ctx.get("cfg"), _v5_pre.get("blocks"),
-                                               card=ctx.get("longform_card") or {})
-                    ctx["v5_gate_selfheal"] = {k: _heal.get(k) for k in
-                                               ("ok", "degraded", "via", "rounds", "blocks")}
-                    if _heal.get("ok"):
-                        ctx["longform_card"] = _heal.get("card") or ctx.get("longform_card") or {}
-                        if _heal.get("degraded"):
-                            ctx["v5_preflight_downgraded"] = True
-                            proj.log(f"⚠️ 第{no}章章卡降级放行（legacy），继续写作；写后闸门照常追责")
-                        else:
-                            proj.log(f"🧭 第{no}章章卡闸门自愈通过（{_heal.get('via')}），继续写作")
-                    else:
-                        # 自愈本身失败（极端异常）：保持旧行为——标 failed 跳过本章
-                        with proj.lock:
-                            _pl0 = proj.plan() or {}
-                            for _c0 in _pl0.get("chapters") or []:
-                                if _c0.get("chapterNumber") == no:
-                                    _c0["status"] = "failed"
-                                    _c0["v5Blocks"] = _v5_pre["blocks"][:8]
-                            proj.save_plan(_pl0)
-                        return
-            if _v5_pre.get("directives"):
-                ctx["v5_directives"] = _v5_pre["directives"]
-    except Exception as _e:
-        proj.log(f"⚠️ v5 写前闸门异常（不阻断）：{_e}")
+    if not _prepare_chapter_contract(proj, ctx, no, _bk):
+        return
     # v4.36.0：本章事实卡（零 token、确定性）。把「谁能出场 / 该兑现什么 / 能新增几个专名」
     # 在写之前钉死——这是「写前契约」，而不是写完再查。
     try:
@@ -3953,62 +4393,7 @@ def _write_chapter(proj, ch, min_words, max_retries):
     except Exception:
         ctx["factcard_text"] = ""
     # v4.24.0：极速模式是**本书级**开关。只问 express.on()，不在这里拼 cfg 条件。
-    _expr = express.on(ctx.get("cfg") or {})
-    # v4.33.9：世界观红线 + 全书口癖账本（写前注入，零 LLM）
-    _banned = _world_banned_terms(plan0)
-    if _banned:
-        ctx["world_banned"] = _banned
-    try:
-        _done_units = sum(1 for c in (proj.plan() or {}).get("chapters", [])
-                          if c.get("status") == "completed")
-        _lex = lexicon_ledger.banned_block(proj.path, units_done=_done_units)
-        if _lex:
-            ctx["lexicon_note"] = _lex
-            proj.log("📖 " + _lex.strip().splitlines()[1][:100])
-    except Exception:
-        pass
-    # v4.20 C3：规划师纠偏指引（每批收尾时规划师校准写入 plan.meta.drift_guidance，随写作提示注入）
-    try:
-        _dg = str(((proj.plan() or {}).get("meta") or {}).get("drift_guidance") or "").strip()
-        if _dg:
-            ctx["drift_guidance"] = _dg
-    except Exception:
-        pass
-    # v4.24.4：一致性巡检的修复计划（待填坑）——随写作提示置顶注入
-    try:
-        _fp = ((proj.plan() or {}).get("meta") or {}).get("fill_plan") or []
-        _fp_live = [f for f in _fp if isinstance(f, dict) and f.get("pit") and not f.get("filled_in")]
-        if _fp_live:
-            ctx["fill_plan"] = _fp_live[:6]
-    except Exception:
-        pass
-    # v4.7.0（借鉴 reveric 手法账本）：把最近几章的断章钩子/情绪/紧张度注入写作上下文，
-    # 防止连续多章用同款钩子、同款情绪（模式收敛）。
-    try:
-        fp = os.path.join(proj.path, "21-章摘要.jsonl")
-        hooks = []
-        if os.path.exists(fp):
-            with open(fp, encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        d = json.loads(line)
-                        q = d.get("quality_signals") or {}
-                        hooks.append({"n": d.get("n"),
-                                      "hook_type": q.get("hook_type") or "",
-                                      "emotion": q.get("emotion") or "",
-                                      "tension": q.get("tension")})
-                    except Exception:
-                        continue
-        ctx["recent_hooks"] = hooks[-5:]
-    except Exception:
-        pass
-    # v4.16.2：写作提示带 110% 硬下限，验收仍按 min_words
-    # v4.24.0：极速模式仍给目标字数（少给会让章卡的目标/冲突/兑现装不下），但不额外加 10% 加压
-    ctx["min_words_target"] = int(min_words * (1.0 if _expr else 1.1))
-    qn = _pop_queue_note(proj, no)
-    if qn:
-        ctx["queue_note"] = qn
-        proj.log(f"📌 第{no}章注入读者即时指令：「{qn[:30]}」")
+    _expr, _banned = _enrich_chapter_context(proj, ctx, plan0, no, min_words)
     # ── v4.22.2：章内断点续写 ──────────────────────────────────────────────
     # 中断（人工暂停 / 上游断流）后点「继续」，必须接着草稿写，而不是从第一段重来。
     _draft = _read_draft(proj, no)
@@ -4029,37 +4414,7 @@ def _write_chapter(proj, ch, min_words, max_retries):
     # v4.36.0：工艺闸门——写后立刻做确定性体检（零 token）。
     # 能自愈的（复读/元信息泄漏/数数穿帮/格式污染）当场修掉；
     # 修不了的（半句截断、禁出场人物）记档并告警，交给重写或作者处理。
-    try:
-        from . import craft_check as _cc
-        _cfg_now = ctx.get("cfg") or {}
-        _fnd = _cc.check_chapter(body, n=no, cfg=_cfg_now)
-        _blk = [x for x in _fnd if x.get("severity") == "block"]
-        if _blk:
-            _new, _applied = _cc.autofix(body, _blk)
-            if _applied:
-                body = _new
-                proj.log(f"🧹 第{no}章工艺自愈：{'、'.join(_applied)}")
-                _fnd = _cc.check_chapter(body, n=no, cfg=_cfg_now)
-                _blk = [x for x in _fnd if x.get("severity") == "block"]
-        # 事实回查：禁出场人物 / 人名漂移（需要写前事实卡）。
-        # 注意它必须无条件跑——不能挂在「已有工艺硬伤」的分支里，
-        # 否则稿子字数/格式都干净、只是写死了已退场人物的章节会整条漏检。
-        try:
-            from . import factcard as _fcmod
-            _ff = _fcmod.validate(ctx.get("factcard") or {}, body, no)
-            _blk += [{"gate": x["code"], "layer": "A", "severity": "block",
-                      "chapter": no, "message": x["message"], "evidence": x["evidence"]}
-                     for x in _ff if x.get("level") == "block"]
-        except Exception:
-            pass
-        if _blk:
-            proj.log(f"⚠️ 第{no}章仍有 {len(_blk)} 项硬伤："
-                     + "；".join(str(x.get("message"))[:44] for x in _blk[:3]))
-            _record_craft_blocks(proj, no, _blk)
-        else:
-            _clear_craft_blocks(proj, no)
-    except Exception:
-        pass
+    body = _check_chapter_craft(proj, ctx, body, no)
     _save_draft(proj, no, body)      # 首段落地即存档：之后的任何中断都能接着写
     fp = _chapter_file_path(proj, ch)
     if os.path.exists(fp):
@@ -4069,19 +4424,7 @@ def _write_chapter(proj, ch, min_words, max_retries):
             pass
     # v4.8.0：重复检测门禁——与最近 3 章正文做 3-gram Jaccard，>0.5 判定撞车，
     # 带「禁抄开头」指令自动重写一次；仍重复则告警（不无限重试）。
-    def _recent_opens():
-        opens = []
-        for c2 in sorted((proj.plan() or {}).get("chapters") or [],
-                         key=lambda x: x.get("chapterNumber") or 0):
-            if c2.get("chapterNumber") == no or c2.get("status") != "completed":
-                continue
-            fp2 = _chapter_file_path(proj, c2)
-            if fp2 and os.path.exists(fp2):
-                opens.append(_clean_chapter_text(open(fp2, encoding="utf-8").read())[:300])
-            if len(opens) >= 3:
-                break
-        return opens
-    recent_opens = _recent_opens()
+    recent_opens = _recent_chapter_openings(proj, no)
     _sim = _jaccard(_trigrams(body), _trigrams("".join(recent_opens))) if recent_opens else 0.0
     if (not _from_draft) and recent_opens and _sim > 0.5:
         if _expr:
@@ -4105,203 +4448,26 @@ def _write_chapter(proj, ch, min_words, max_retries):
     # 不等导出闸才发现：命中即带处置指令回灌重写一次；仍命中则留痕放行（导出闸 enforcing 兜底）。
     # 只查读者可见正文（chapter_body 口径），概要/备注小节不参与判定；极速模式也不例外——
     # 污染类残留（diagonally、「继续写」式独白）进稿的成本远高于一次重写调用。
-    _purity_txt = purity.chapter_body(body)
-    _purity = delivery_gate.chapter_purity_blocks(_purity_txt, title=ch["title"], chapter_no=no,
-                                                  banned_terms=_banned,
-                                                  allowed_latin=latin_allowlist(proj))
-    if _purity and not _from_draft:
-        proj.log(f"🚨 第{no}章落盘预检命中 {', '.join(f['code'] for f in _purity)}（{_purity[0]['name']}），带指令回灌重写…")
-        _evt(_bk, "writer", phase="warn", title="落盘前三查命中，回灌重写",
-             output="；".join(f"{f['code']} {f['detail'][:48]}" for f in _purity), chapter=no)
-        ctx3 = dict(ctx)
-        if recent_opens:
-            ctx3["ban_openings"] = recent_opens
-        ctx3["delivery_directives"] = delivery_gate.rewrite_directives(_purity)
-        body3 = _strip_generated_heading(
-            purity.sanitize_chapter(_strip_chatter(workflow.write_chapter(ctx3))))
-        _purity3 = delivery_gate.chapter_purity_blocks(purity.chapter_body(body3),
-                                                       title=ch["title"], chapter_no=no,
-                                                       banned_terms=_banned,
-                                                       allowed_latin=latin_allowlist(proj))
-        if not _purity3:
-            body = body3
-            proj.log(f"✅ 第{no}章重写后落盘预检通过")
-        else:
-            proj.log(f"⚠️ 第{no}章重写后仍命中 {', '.join(f['code'] for f in _purity3)}，"
-                     "保留原稿并标记人工复核（导出闸会拦截）")
-            _evt(_bk, "writer", phase="warn", title="落盘前三查未清除，标记人工复核",
-                 output=f"{_purity3[0]['code']} {_purity3[0]['detail'][:48]}", chapter=no)
+    body = _rewrite_chapter_purity(proj, ctx, body, ch, no, _bk, _banned,
+                                   recent_opens, _from_draft)
     # v4.33.9：复述前情检测——章首 500 字与上一章全文滑窗比对（撞车门只看开头 vs 开头，
     # 整段复述可以发生在正文中部；《收服十万巨兽》第2/3章实测）。
-    _prev_full = ""
-    try:
-        _cands = [c2 for c2 in (proj.plan() or {}).get("chapters") or []
-                  if c2.get("chapterNumber") != no and c2.get("status") == "completed"
-                  and (c2.get("chapterNumber") or 0) < (no or 0)]
-        if _cands:
-            _pc = max(_cands, key=lambda x: x.get("chapterNumber") or 0)
-            _pfp = _chapter_file_path(proj, _pc)
-            if _pfp and os.path.exists(_pfp):
-                _prev_full = _clean_chapter_text(open(_pfp, encoding="utf-8").read())
-    except Exception:
-        _prev_full = ""
-    _overlap = 0.0 if _from_draft else _prev_body_overlap(body, _prev_full)
-    if _overlap > 0.55 and _prev_full:
-        proj.log(f"🚨 第{no}章章首与上一章正文大面积重合（{_overlap:.2f}），判定复述前情，自动重写…")
-        _evt(_bk, "writer", phase="warn", title="复述前情检测命中，回灌重写",
-             output=f"章首与上一章相似度 {_overlap:.2f}", chapter=no)
-        ctx4 = dict(ctx)
-        if recent_opens:
-            ctx4["ban_openings"] = recent_opens
-        ctx4["ban_openings"] = (ctx4.get("ban_openings") or []) + [_prev_full[:300]]
-        body4 = _strip_generated_heading(
-            purity.sanitize_chapter(_strip_chatter(workflow.write_chapter(ctx4))))
-        if _prev_body_overlap(body4, _prev_full) <= 0.55:
-            body = body4
-            proj.log(f"✅ 第{no}章重写后复述前情检测通过")
-        else:
-            proj.log(f"⚠️ 第{no}章重写后仍与上一章高度重合（{_overlap:.2f}），保留并标记人工复核")
-            _evt(_bk, "writer", phase="warn", title="复述前情未清除，标记人工复核",
-                 output=f"相似度 {_overlap:.2f}", chapter=no)
+    body = _rewrite_chapter_recap(proj, ctx, body, no, _bk, recent_opens, _from_draft)
     # v4.16.2：字数保障体系——
     #   首写目标 = min_words × 1.1（写作提示带硬下限）；
     #   扩充结果有采纳门禁（比当前短 = LLM 抽风，丢弃防「2858→458」倒退）；
     #   最后一轮改用末尾续写拼接（增量保证，不再全文重写）。
-    from bot import wordguard
-    _cn_len = wordguard.cn_len
-    # v4.21.2 字数新标准（用户定稿）：验收线 = 标准字数的 90%，达到 70% 只做一次
-    # 末尾轻量续写补足（不再整章反复扩写——无效编写极耗 token）；评分 ≥ pass_line
-    # （80）的章不做整章重写，与字数解耦。
-    # v4.24.0：极速模式验收线降到 60%、只补一轮。目标字数照给，砍的是「为凑字数反复扩写」。
-    word_floor = int(min_words * (express.WORD_FLOOR_RATIO if _expr else 0.9))
-    soft_floor = word_floor if _expr else int(min_words * 0.7)
-    _rounds = 0 if _expr else max_retries
-    words, ok, i = 0, False, 0
-    for i in range(_rounds + 1):
-        _draft = f"# 第{no:02d}章 {ch['title']}\n\n{body}"
-        _w = book_health.save_chapter(proj, no, _draft, kind="draft",
-                                      target=min_words, snapshot=False)
-        if not _w.get("ok"):
-            proj.log(f"⛔ 第{no}章初稿被门禁拒绝（{_w.get('reason')}），本轮不写盘")
-            ch["status"] = "failed"
-            break
-        ok, words = skill.check_words(fp, word_floor)
-        if ok:
-            _clear_draft(proj, no)     # 本章定稿：草稿检查点已完成使命
-            break
-        prev_len = _cn_len(body)
-        last_round = (i == max_retries)
-        pct = f"{words * 100 // min_words}%" if min_words else "?"
-        # 达到标准 70%：字数已大体成形，整章扩写是无效编写——直接末尾续写补足到 90% 线
-        if not last_round and words >= soft_floor:
-            need = max(300, word_floor - words + 150)
-            proj.log(f"⚠️ 第{no}章 {words} 字（标准的 {pct}，验收线 {word_floor}），末尾轻量续写补足约 {need} 字…")
-            _evt(_bk, "writer", phase="warn", title="字数未达 90% 线，轻量续写补足",
-                 output=f"{words} 字（{pct}），续写约 {need} 字", chapter=no)
-            cont = purity.strip_fragment(workflow.continue_chapter(body, ctx, need_words=need))
-            cont_len = _cn_len(cont)
-            if cont_len >= 120:
-                body = body.rstrip() + "\n\n" + cont
-                _save_draft(proj, no, body)
-                proj.log(f"➕ 续写拼接 {cont_len} 字（拼接后约 {prev_len + cont_len} 字）")
-            else:
-                proj.log(f"⚠️ 续写返回 {cont_len} 字（过短），保留原稿交由验收阶段处理")
-            continue
-        if last_round:
-            need = max(600, word_floor - words + 200)
-            proj.log(f"⚠️ 第{no}章仅 {words} 字（标准的 {pct}，验收线 {word_floor}），末轮从结尾续写补足约 {need} 字…")
-            _evt(_bk, "writer", phase="warn", title="字数不足，末轮续写补足",
-                 output=f"{words} 字，续写约 {need} 字", chapter=no)
-            cont = purity.strip_fragment(workflow.continue_chapter(body, ctx, need_words=need))
-            cont_len = _cn_len(cont)
-            if cont_len >= 120:
-                body = body.rstrip() + "\n\n" + cont
-                _save_draft(proj, no, body)
-                proj.log(f"➕ 续写拼接 {cont_len} 字（拼接后约 {prev_len + cont_len} 字）")
-            else:
-                proj.log(f"⚠️ 续写返回 {cont_len} 字（过短），保留原稿交由验收阶段处理")
-            if _expr:
-                # 极速模式只有这一轮：标准模式靠下一轮循环重新验收，这里没有下一轮，
-                # 不重新落盘 + 复检的话 words 会停在续写前的旧值，本章白白判失败。
-                _draft = f"# 第{no:02d}章 {ch['title']}\n\n{body}"
-                _w = book_health.save_chapter(proj, no, _draft, kind="draft",
-                                              target=min_words, snapshot=False)
-                if _w.get("ok"):
-                    ok, words = skill.check_words(fp, word_floor)
-                else:
-                    proj.log(f"⛔ 第{no}章续写终稿被门禁拒绝（{_w.get('reason')}），本章按失败处理")
-                    ch["status"] = "failed"
-            continue
-        proj.log(f"⚠️ 第{no}章仅 {words} 字（不足标准的 70%），按 content-expansion.md 扩写（第{i+1}轮）")
-        _evt(_bk, "writer", phase="warn", title=f"字数不足标准的70%，扩写第{i+1}轮",
-             output=f"{words} 字，少于软线 {soft_floor}", chapter=no)
-        new_body = _strip_chatter(workflow.expand_chapter(body, ctx, min_words=min_words, current_words=prev_len))
-        new_len = _cn_len(new_body)
-        if new_len < max(prev_len, int(min_words * 0.8)):
-            # 扩充结果比当前还短/明显异常 → 丢弃（LLM 抽风返回删节版曾致 2858→458 倒退）
-            proj.log(f"⚠️ 扩充结果仅 {new_len} 字（劣于当前 {prev_len}），本轮结果已丢弃")
-            _evt(_bk, "writer", phase="warn", title="扩写结果劣于当前，丢弃",
-                 output=f"{new_len} 字，劣于当前 {prev_len}", chapter=no)
-            continue
-        body = new_body
-        _save_draft(proj, no, body)
+    body, ok, words, i = _ensure_chapter_length(
+        proj, ch, body, ctx, no, min_words, max_retries, _expr, fp)
     # 章节元数据 → 大纲摘要 + 设定词典 + 章节摘要/线索账本（复用同一 meta，不加 LLM 调用）
-    try:
-        meta = workflow.chapter_meta(_strip_chatter(open(fp, encoding="utf-8").read())[:9000], ctx)
-        summary = meta.get('summary', '')
-        with open(os.path.join(proj.path, "01-大纲.md"), "a", encoding="utf-8") as f:
-            f.write(f"\n### 第{no:02d}章 摘要\n{summary}\n")
-            for t in (meta.get("new_terms") or [])[:10]:
-                f.write(f"- 设定：{t.get('name','')}（已知：{t.get('known','')}，真相：{t.get('truth','')}，揭示：待定）\n")
-        # 连续性：章节摘要账本（若文件存在才追加，旧项目无则跳过）
-        cs = os.path.join(proj.path, "11-章节摘要.md")
-        if os.path.exists(cs):
-            with open(cs, "a", encoding="utf-8") as f:
-                f.write(f"\n## 第{no:02d}章 {ch['title']}\n- 摘要：{summary}\n"
-                        f"- 未解决连贯性问题：（本章写后自检，若有则填写，否则「无」）\n")
-        cl = os.path.join(proj.path, "10-线索账本.md")
-        if os.path.exists(cl):
-            with open(cl, "a", encoding="utf-8") as f:
-                f.write(f"\n_第{no:02d}章后新增/强化线索（登记，控制数量）：_\n")
-                for t in (meta.get("new_terms") or [])[:5]:
-                    f.write(f"- 线索：{t.get('name','')}（已知：{t.get('known','')}，真相：{t.get('truth','')}）→ 需计划兑现\n")
-    except Exception as e:
-        proj.log(f"⚠️ 第{no}章元数据提取失败：{e}")
-        summary = ""
+    summary = _update_chapter_metadata(proj, ch, ctx, no, fp)
     # v4.33.9：口癖账本记账 + 每 10 章阶段体检（确定性、零 LLM、不阻断）
     try:
         _final_txt = _strip_chatter(open(fp, encoding="utf-8").read()) if os.path.exists(fp) else body
         lexicon_ledger.record(proj.path, no, _final_txt)
     except Exception:
         pass
-    if no and str(no).isdigit() and int(no) % 10 == 0:
-        try:
-            _rows = []
-            for c2 in sorted((proj.plan() or {}).get("chapters") or [],
-                             key=lambda x: x.get("chapterNumber") or 0):
-                if c2.get("chapterNumber") == no or c2.get("status") != "completed":
-                    continue
-                _p2 = _chapter_file_path(proj, c2)
-                if _p2 and os.path.exists(_p2):
-                    _rows.append({"n": c2.get("chapterNumber"),
-                                  "title": c2.get("title") or "",
-                                  "text": _clean_chapter_text(open(_p2, encoding="utf-8").read())})
-                if len(_rows) >= 10:
-                    break
-            if _rows:
-                checkup.stage_checkup(proj, _rows, kind="novel")
-            try:
-                from . import story_kernel as _v5
-                if _v5.enabled(proj):
-                    _st = _v5.structure_check(proj, upto=no)
-                    if _st.get("issues"):
-                        _sev = [x for x in _st["issues"] if x.get("level") == "block"]
-                        _msg = "；".join(str(x.get("message")) for x in _st["issues"][:4])
-                        proj.log(("🚨 v5 结构体检：" if _sev else "⚠️ v5 结构提醒：") + _msg)
-            except Exception:
-                pass
-        except Exception as e:
-            proj.log(f"⚠️ 阶段体检失败（不影响创作）：{e}")
+    _run_chapter_stage_checkup(proj, no)
     # v3.1.0：默认章名 → 用本章摘要起真名（写完即定名，不额外读全文）
     if summary:
         _name_chapter(proj, no, summary)
@@ -4323,24 +4489,7 @@ def _write_chapter(proj, ch, min_words, max_retries):
     except Exception:
         pass
     # v5.0：章后闸门——主角缺席/场景循环/声音同质/长度失控，不过不标完成。
-    _v5_hard = False
-    try:
-        from . import story_kernel as _v5
-        if _v5.enabled(proj):
-            _final_txt = open(fp, encoding="utf-8").read() if os.path.exists(fp) else body
-            _v5_g = _v5.post_gate(proj, no, _final_txt, ctx.get("longform_card") or {}, ctx.get("cfg"))
-            if _v5_g.get("blocks"):
-                _v5_hard = True
-                _record_craft_blocks(proj, no, _v5_g["blocks"])
-                _msg = "；".join(f"[{f['code']}] {f['message']}" for f in _v5_g["blocks"][:4])
-                proj.log(f"⛔ 第{no}章 v5 章后闸门未通过：{_msg}")
-                _evt(_bk, "writer", phase="warn", title="v5 章后闸门未通过，本章标记失败",
-                     output=_msg[:220], chapter=no)
-            elif _v5_g.get("warns"):
-                proj.log("⚠️ v5 章后提醒：" + "；".join(
-                    f"[{f['code']}] {f['message']}" for f in _v5_g["warns"][:3]))
-    except Exception as _e:
-        proj.log(f"⚠️ v5 章后闸门异常（不阻断）：{_e}")
+    _v5_hard = _run_chapter_post_gate(proj, ctx, no, fp, body, _bk)
     # 第1章：文风校准回填（极速模式跳过——这是一次纯质量相关的 LLM 调用）
     if no == 1 and not _expr:
         try:
@@ -4381,93 +4530,9 @@ def _write_chapter(proj, ch, min_words, max_retries):
     # v4.20 C4：去味师是必经环节——正文定稿（字数达标）后总是先跑 deslop，与质量门禁开关解耦
     #（deslopper 被停用时 deslop_chapter 内部自动跳过原样返回；LLM 失败保留原文，绝不阻断）。
     # v4.24.0：极速模式整块跳过——去味与评分/重写都不产出新剧情，却是每章最贵的两次长调用。
-    if _expr:
-        proj.log(f"⚡ 极速模式：第{no}章跳过去味与逐章评分（只保留摘要与连续性索引）")
-        _evt(_bk, "writer", phase="done", title=f"第{no}章完成（极速模式：不评分、不重写）",
-             output=f"{words} 字", chapter=no)
-    elif ok:
-        try:
-            _cfg_now = (proj.plan() or {}).get("config") or {}
-            _body_now = open(fp, encoding="utf-8").read()
-            ds = workflow.deslop_chapter(_body_now, {"cfg": _cfg_now}, key=_bk, chapter_no=no)
-            _ds_clean = purity.sanitize_chapter(ds.get("cleaned") or "") if ds.get("cleaned") else ""
-            if _ds_clean and _ds_clean.strip() and _ds_clean != _body_now:
-                _g = book_health.save_chapter(proj, no, _ds_clean, label="去味前",
-                                              kind="deslop", orig=_body_now)
-                if _g.get("ok"):
-                    proj.log(f"🧹 第{no}章 deslop 定点去味 {len(ds.get('findings') or [])} 处")
-                else:
-                    proj.log(f"↩️ 第{no}章去味稿被门禁拦下（{_g.get('reason')}），保留原稿")
-        except Exception as e:
-            proj.log(f"⚠️ 第{no}章去味失败（不阻断）：{e}")
-        # 逐章评分/自动重写：仍受 chapter_quality 开关与审稿人岗位启停控制（deslop 已拆出，不再依赖此分支）
-        try:
-            from . import agents as _agents_mod
-            _reviewer_off = "reviewer" in _agents_mod.disabled_agents()
-        except Exception:
-            _reviewer_off = False
-        if _reviewer_off:
-            proj.log(f"⏭️ 审稿人岗位已停用：第{no}章跳过逐章评分/自动重写")
-        elif _cfg_defaults().get("chapter_quality", True):
-            try:
-                _d = _cfg_defaults()
-                # v4.38.0：写作期只对「硬不合格」（<60）立即重写；60–80 分不在这里动，
-                # 等成书终审用全书总评分决定是否值得改（见 bot/final_review.py）。
-                proj.log(f"📊 第{no}章逐章评分（低于 {_EARLY_REWRITE_LINE} 分立即局部重写，"
-                         f"60–{final_review.POLICY['defer']} 分留到全书终审再判，最多 {_d.get('max_ch_rounds', 2)} 轮）…")
-                fin = _auto_rewrite_chapter(proj, no, skip_deslop=True,
-                                            pass_line=_EARLY_REWRITE_LINE,
-                                            max_rounds=int(_d.get("max_ch_rounds", 2)))
-                _st = ((proj.plan().get("meta") or {}).get("chapter_scores", {}).get(str(no), {}).get("status"))
-                proj.log(f"📊 第{no}章 {fin if fin is not None else '?'} 分（{_st}）")
-            except Exception as e:
-                proj.log(f"⚠️ 第{no}章逐章评分失败（不阻断）：{e}")
-    _index_chapter_continuity(proj, ch, ctx.get("cfg"))   # 极速模式保留：一致性靠它，不靠评分
-    # v4.24.4：一致性巡检——每 audit_every 章（默认10）自动跑一次（异步不阻塞写作）
-    try:
-        from bot import audit as _audit
-        _audit.maybe_auto(_bk, no)
-    except Exception:
-        pass
-    # v4.27.0：技能进化自动提案——每 25 章从真实写作数据（跨书评分弱点）生成一次
-    # 候选技能（只进候选区，人工审批转正；skill_evolution.auto_propose 可关）。
-    try:
-        _se_cfg = (_cfg_defaults().get("skill_evolution") or {})
-        if _se_cfg.get("auto_propose", True) and no > 0 and no % 25 == 0:
-            import threading as _th
-            def _evo_propose():
-                try:
-                    from bot import skill_evo as _se
-                    _r = _se.auto_upgrade("novel", cfg=plan.get("config") or {})
-                    if isinstance(_r, dict) and _r.get("ok") and _r.get("action") == "promoted":
-                        proj.log(f"🧬 写作技能已自动升级（第 {no} 章节点，评测 delta={_r.get('delta')}）——新技能注入后续写作")
-                    elif isinstance(_r, dict) and _r.get("ok") and _r.get("action") == "rejected":
-                        proj.log(f"🧬 进化候选未达标已自动驳回（delta={_r.get('delta')}），继续收集数据")
-                    elif isinstance(_r, dict) and _r.get("error"):
-                        proj.log(f"🧬 进化未触发：{_r.get('error')}")
-                except Exception as e:
-                    proj.log(f"🧬 进化升级失败（不阻断）：{e}")
-            _th.Thread(target=_evo_propose, daemon=True).start()
-    except Exception:
-        pass
-    if not _expr:
-        _maybe_backflow_titles(proj, no)   # v2.3.0 任务一：每 10 章里程碑基于已成稿回流书名候选（防御性，绝不抛）
-    # v4.21.5：章节完成卡永久写入对话流（type=chapter，含最终评分）——
-    # 刷新后历史原样重放为章节卡（预览/展开全文/复制全文/从此章分支创作/章节工作台）。
-    # v4.21.0 活动流改版后旧 SSE 追章链路停走，此记录无人再写、章节卡一度消失，此处恢复。
-    try:
-        # 注意：只导入 _save_chat_msg——_clean_chapter_text 用本模块的同名函数，
-        # 在函数内 import 同名会遮蔽模块级定义，导致前文反撞车检查报 free variable 错。
-        from bot.v2api import _save_chat_msg
-        _final_score = ((proj.plan().get("meta") or {}).get("chapter_scores") or {}).get(str(no), {}).get("score")
-        _save_chat_msg(proj, "assistant", _clean_chapter_text(open(fp, encoding="utf-8").read()),
-                       {"type": "chapter", "no": no, "title": ch.get("title") or f"第{no}章",
-                        "words": words, "quality": _final_score,
-                        "tokens": llm.book_chapter_tokens(_bk, no),
-                        "completedAt": _ch_started_at if _soft_ok else ""})
-    except Exception:
-        pass
-    llm.set_chapter(None)   # v2.9.0：本章结束，之后的审校/成书调用不再计入任何章
+    _run_chapter_quality(proj, no, fp, _expr, ok, _bk, words)
+    _finish_chapter_bookkeeping(proj, ch, ctx, plan, no, fp, _expr, _bk,
+                                words, _soft_ok, _ch_started_at)
 
 def _validate_and_finish(proj):
     try:
@@ -5232,6 +5297,20 @@ def _plan_of(pdir):
     return "", "", {}
 
 
+def _book_cfg(key):
+    """严格读取全文体作品配置；作品/计划缺失或损坏时不得静默回落全局模型。"""
+    pdir = _project_dir(str(key or ""))
+    if not pdir or not os.path.isdir(pdir):
+        raise FileNotFoundError("作品不存在或已被删除")
+    _med, plan_path, plan = _plan_of(pdir)
+    if not plan_path:
+        raise ValueError("作品计划缺失")
+    if not isinstance(plan, dict) or not plan:
+        raise ValueError("作品计划不可读")
+    cfg = plan.get("config") or {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
 def medium_of_key(key) -> str:
     """v4.32.3：按磁盘计划文件判断文体，与作品库 library_item/library_all 同一事实源。
 
@@ -5548,10 +5627,6 @@ def delete_book(key, hard=False):
         # 已删路径的 Project，queue_action 等写入路径会把目录连同空壳计划重建出来；
         # 活动流 ring/落盘水位与流水标志也一并清掉。
         try:
-            _BOOK_LOCKS.pop(key, None)
-        except Exception:
-            pass
-        try:
             _RW_PROGRESS.pop(key, None)
         except Exception:
             pass
@@ -5576,21 +5651,15 @@ def delete_book(key, hard=False):
     return {"ok": True, "hard": False, "archived": True,
             "note": "已移入回收站（可恢复）", "item": res.get("item")}
 
-# ---------- v0.7 R3：逐章『保留更好』守护 + 按书任务串行（防并发写同一本书死锁）----------
+# ---------- v0.7 R3：逐章『保留更好』守护 + 按书任务串行（防并发写同一本书）----------
 import contextlib
-_BOOK_LOCKS = {}          # key -> threading.RLock（同一本书的 重写/门禁 串行，防 proj.lock 竞争死锁）
-_BL_LOCK = threading.Lock()
+
 
 @contextlib.contextmanager
 def _acq_book(key):
-    """同一本书的重写/门禁/一键任务串行（可重入：门禁内部再调重写不自我死锁）；跨书互不影响。"""
-    with _BL_LOCK:
-        lk = _BOOK_LOCKS.setdefault(key, threading.RLock())
-    lk.acquire()
-    try:
+    """与 Project.lock 共用同一路径锁，统一计划/章节的读改写临界区。"""
+    with path_lock(_project_dir(key)):
         yield
-    finally:
-        lk.release()
 
 import functools
 def _serialize_book(fn):
@@ -6632,8 +6701,8 @@ def run_release_gate(key, cfg_over=None):
     return {"before": before, "after": final, "released": meta["released"], "cancelled": cancelled,
             "pass_line": pl, "rounds": len(gate_results), "gate_results": gate_results}
 
-def pick_title(key, title):
-    """选定书名：改名（同步 02.meta.name + 成书文件名）并开写。用于 awaiting_title 项目。"""
+def pick_title(key, title, autostart=True):
+    """选定书名：改名（同步 02.meta.name + 成书文件名）；autostart 控制是否立即开写。"""
     try:
         proj = Project(_project_dir(key), key)
         with proj.lock:
@@ -6656,8 +6725,9 @@ def pick_title(key, title):
             proj.save_plan({**plan, "meta": meta, "novelName": title, "projectPath": proj.path})
     except ValueError:
         return None
-    # v4.15.2：尊重批量写作设置
-    start_writing(proj, batch_size=((plan.get("config") or {}).get("batch_size")))
+    # v4.15.2：尊重批量写作设置；规划链可先补全元数据，再统一启动一次。
+    if autostart:
+        start_writing(proj, batch_size=((plan.get("config") or {}).get("batch_size")))
     # v5.5：交接语——选名换 key 后，新会话的聊天历史里必须有完整上下文
     # （书名/进度/下一步动作）。总编辑读 chat_log 接「继续」全靠这一段，
     # 没有它就会把新书当《未命名》空书（实测开书断层）。

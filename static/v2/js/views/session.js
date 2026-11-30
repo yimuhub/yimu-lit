@@ -16,7 +16,7 @@ import { toast, confirmDialog } from '../core/ui.js';
 import { createComposer } from '../components/composer.js';
 import { createChatView } from '../components/chat.js';
 import { renderPlanBar } from '../components/planbar.js';
-import { resolveModelChoice } from '../core/prefs.js';
+import { globalTextModel, resolveModelChoice } from '../core/prefs.js';
 
 const STEPS = [
   { id: 'recall', label: '读取作品记忆与规划' },
@@ -62,10 +62,12 @@ export function buildStreamPayload(payload, state = store.get()) {
   // 全部文体统一带 key；无绑定 directChat 不带 key/project_key。
   const medium = payload.medium || state.workMedium || (state.ui && state.ui.medium) || 'novel';
   const withWork = Boolean(state.currentKey);
-  // 已绑书不传显示值，后端从 plan.config 读严格绑定；未绑定则最近有效选择 →
-  // 全局文本默认，保证创建/对话请求拿到完整 provider_id + model 对。
+  // 已绑书不传显示值；未绑定的既有作品只能用全局默认，最近选择不得跨书泄漏。
+  // 无书新建/直聊才沿用本机最近选择。
   const bookBound = Boolean(state.work && state.work.model_bound);
-  const choice = bookBound ? { providerId: '', model: '' } : resolveModelChoice(state);
+  const choice = withWork
+    ? (bookBound ? { providerId: '', model: '' } : globalTextModel(state))
+    : resolveModelChoice(state);
   const hasChoice = Boolean(choice.providerId && choice.model);
   return {
     message: text,
@@ -82,6 +84,7 @@ export function buildStreamPayload(payload, state = store.get()) {
 function modelName(state) {
   /* v5.9.0（死规律）：本书绑定了创作模型时，过程卡显示绑定值——创作确实全程用它。 */
   if (state.work && state.work.model_bound && state.work.model) return state.work.model;
+  if (state.currentKey) return globalTextModel(state).model || '全局默认';
   const chosen = state.ui.model;
   if (chosen) return chosen;
   /* v4.34.0：修复回退链——active_model_options 返回的字段是

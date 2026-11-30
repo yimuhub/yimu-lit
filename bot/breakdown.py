@@ -34,7 +34,7 @@ from collections import Counter
 
 from . import ingest, lexicon_ledger, llm
 from .paths import data
-from .safeio import atomic_write_json, safe_join
+from .safeio import atomic_write_json
 
 # ---------------------------------------------------------------- 常量（tests monkeypatch DATA_DIR 即可整体隔离）
 
@@ -690,7 +690,7 @@ def run_breakdown(bd_id: str, cfg: dict | None = None) -> dict:
                     save_project(bd)
                 except (OSError, ValueError):
                     pass
-                ok = analyze_chapter(bd, c, cfg)   # state 由 analyze_chapter 写（done/failed）
+                analyze_chapter(bd, c, cfg)   # state 由 analyze_chapter 写（done/failed）
                 bd["progress"] = _progress_of(bd)
                 bd["characters"] = aggregate_characters(bd)
                 try:

@@ -306,12 +306,16 @@ def test_remove_and_deactivate_fallbacks_are_kind_scoped(prov_file):
     data = providers.load_data()
     assert data["default_provider"] == t["id"]
     assert data["default_image_provider"] == ""
-    # 再建一条图像（自动设默认）后删除文本默认：文本默认回落空、绝不指到图像条目
+    # 唯一文本来源不能被图像条目“冒充替代”；先拦下删除，再补文本后验证同类回落
     i2 = providers.add_provider({"kind": "image", "name": "图像B",
                                  "base_url": "http://127.0.0.2:9/v1", "models": ["img-b"]})
+    with pytest.raises(providers.ProviderError, match="唯一的 active 文本"):
+        providers.remove_provider(t["id"])
+    t2 = providers.add_provider({"name": "文本B", "base_url": "https://api.b.com/v1",
+                                 "models": ["m-2"]})
     providers.remove_provider(t["id"])
     data2 = providers.load_data()
-    assert data2["default_provider"] == ""
+    assert data2["default_provider"] == t2["id"]
     assert data2["default_image_provider"] == i2["id"]
 
 
@@ -572,3 +576,44 @@ def test_text_chain_untouched_by_image_entries(lib, prov_file):
     fb = providers.fallback_config({}, exclude_provider=p["id"], exclude_model=m)
     assert fb is None or fb["_provider_id"] != "图像供应商"
     assert providers.global_model()["provider_id"] == p["id"]
+
+
+def test_image_preset_without_base_url_is_rejected(prov_file):
+    with pytest.raises(providers.ProviderError, match="仅提供文本模型"):
+        providers.add_provider({"preset": "openai", "kind": "image", "models": ["image-xl"]})
+    assert providers.load_data()["providers"] == []
+
+
+def test_delete_protects_each_kind_independently(prov_file):
+    providers.add_provider({"name": "文本", "base_url": "https://api.example.com/v1", "models": ["m-1"]})
+    providers.add_provider({"kind": "image", "name": "图像", "base_url": "https://api.example.com/v1", "models": ["img-1"]})
+    data = providers.load_data()
+    text_id = data["default_provider"]
+    with pytest.raises(providers.ProviderError, match="唯一的 active 文本"):
+        providers.remove_provider(text_id)
+    assert len(providers.load_data()["providers"]) == 2
+
+
+def test_save_image_provider_rejects_duplicate_explicit_id(prov_file):
+    providers.add_provider({"kind": "image", "id": "img-a", "name": "图像A",
+                            "base_url": "https://api.example.com/v1", "models": ["img-a1"]})
+    providers.add_provider({"kind": "image", "id": "img-b", "name": "图像B",
+                            "base_url": "https://api.example.com/v1", "models": ["img-b1"]})
+    data = _read_providers(prov_file)
+    data["default_image_provider"] = ""
+    _write_providers(prov_file, data)
+    with pytest.raises(providers.ProviderError, match="id 已被占用"):
+        providers.save_image_provider({"id": "img-a", "base_url": "", "model": ""})
+    ids = [p["id"] for p in providers.load_data()["providers"]]
+    assert ids.count("img-a") == 1
+
+
+def test_generic_test_dispatches_image_entry(prov_file, monkeypatch):
+    providers.add_provider({"kind": "image", "name": "图像",
+                            "base_url": "https://api.example.com/v1", "models": ["img-1"]})
+    image_id = providers.load_data()["providers"][0]["id"]
+    seen = []
+    monkeypatch.setattr(providers, "test_image_provider",
+                        lambda pid: seen.append(pid) or {"ok": True, "detail": "图像探活"})
+    assert providers.test_provider(image_id)["detail"] == "图像探活"
+    assert seen == [image_id]

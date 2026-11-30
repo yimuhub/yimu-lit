@@ -579,14 +579,14 @@ export function renderSidebar(container, ctx) {
               row.dataset.update = 'true';
               /* v4.15.17：一键升级——弹窗确认后自动拉取并重启 */
               const doUpgrade = async () => {
+                if (row.dataset.upgrading === 'true') return;
+                row.dataset.upgrading = 'true';
                 verNum.textContent = '升级中…';
                 let up = null;
                 try {
                   try {
                     up = await api.selfUpdate();
                   } catch (e) {
-                    /* v5.9.1：有作品正在创作时服务端拒绝（409/busy）——让用户选：等一等，
-                       或仍然升级（会中断正在生成的章节；已完成的章节不受影响，重启后可「继续」） */
                     if (!e || e.status !== 409 || !e.payload || e.payload.code !== 'busy') throw e;
                     const go = await confirmDialog({
                       title: '有作品正在创作',
@@ -600,6 +600,27 @@ export function renderSidebar(container, ctx) {
                   }
                   if (up && up.updated) {
                     verNum.textContent = `v${up.to}`;
+                    try {
+                      try {
+                        await api.restart();
+                      } catch (e) {
+                        if (!e || e.status !== 409 || !e.payload || e.payload.code !== 'busy') throw e;
+                        const go = await confirmDialog({
+                          title: '仍有作品正在创作',
+                          message: '更新已下载完成，但重启会中断在途创作。是否仍然重启？',
+                          confirmText: '仍然重启',
+                          cancelText: '稍后重启'
+                        });
+                        if (!go) {
+                          toast('更新已完成，请在没有创作任务时手动重启服务', { tone: 'warning', duration: 8000 });
+                          return;
+                        }
+                        await api.restart({ force: true });
+                      }
+                    } catch (e) {
+                      toast(`更新已完成，但重启失败：${errorText(e, '请手动重启服务')}`, { tone: 'danger', duration: 8000 });
+                      return;
+                    }
                     toast(`已更新到 v${up.to}，服务正在重启…`, { tone: 'success', duration: 8000 });
                     setTimeout(async () => {
                       for (let i = 0; i < 12; i++) {
@@ -615,6 +636,8 @@ export function renderSidebar(container, ctx) {
                 } catch (e) {
                   verNum.textContent = `v${local}`;
                   toast(errorText(e, '升级失败（可重试或手动更新）'), { tone: 'danger', duration: 6000 });
+                } finally {
+                  row.dataset.upgrading = 'false';
                 }
               };
               const ok = await confirmDialog({

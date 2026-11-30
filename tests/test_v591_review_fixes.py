@@ -2,9 +2,11 @@
 
 覆盖：重启沿用原始 --host/--reload、在途创作拦截（重启/自更新 409 + force）、
 自更新包路径校验（zip-slip）、改名映射表损坏不被空表覆盖、在途任务查询。"""
+import gc
 import io
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -15,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as appmod
-from bot import writer
+from bot import llm, safeio, script_writer, writer
 
 
 @pytest.fixture()
@@ -112,16 +114,22 @@ def test_self_update_force_reaches_desktop_branch(client, monkeypatch):
 
 def _zip(names_and_bytes: dict) -> bytes:
     buf = io.BytesIO()
+    package = {
+        "VERSION": "5.9.1",
+        "bot/__init__.py": "",
+        "bot/paths.py": "",
+        **names_and_bytes,
+    }
     with zipfile.ZipFile(buf, "w") as z:
-        for n, b in names_and_bytes.items():
-            z.writestr(n, b)
+        for n, b in package.items():
+            z.writestr("rel-1/" + n.removeprefix("rel-1/"), b)
     return buf.getvalue()
 
 
 def _wire_update(monkeypatch, tmp_path, blob: bytes):
     _desktop_off(monkeypatch)
     monkeypatch.setattr(appmod, "ROOT", str(tmp_path))
-    monkeypatch.setattr(appmod, "_UPDATE_SYNC", ["bot"])
+    monkeypatch.setattr(appmod, "_UPDATE_SYNC", ["bot", "VERSION"])
     monkeypatch.setattr(appmod.version, "current", lambda: "5.9.0")
     import subprocess as _sp_mod
     monkeypatch.setattr(_sp_mod, "run", lambda *a, **k: types.SimpleNamespace(stdout=""))  # 不取 git 凭据
@@ -169,7 +177,7 @@ def test_self_update_installs_clean_package(client, monkeypatch, tmp_path):
                  _zip({"rel-1/bot/writer.py": "# new", "rel-1/bot/sub/a.py": "# a", "rel-1/README.md": "x"}))
     r = client.post("/api/self-update", json={"force": True})
     body = r.json()
-    assert r.status_code == 200 and body["updated"] is True and body["need_restart"] is True
+    assert r.status_code == 200 and body["updated"] is True and body["need_restart"] is True, body
     assert (tmp_path / "bot" / "writer.py").read_text(encoding="utf-8") == "# new"
     assert (tmp_path / "bot" / "sub" / "a.py").read_text(encoding="utf-8") == "# a"
     # 白名单外的条目不落盘；旧版本已备份可回滚
@@ -180,10 +188,14 @@ def test_self_update_installs_clean_package(client, monkeypatch, tmp_path):
 
 def test_self_update_rejects_oversized_package(client, monkeypatch, tmp_path):
     (tmp_path / "bot").mkdir()
-    _wire_update(monkeypatch, tmp_path, _zip({"rel-1/bot/big.py": b"\0" * (300 * 1024 * 1024),
-                                              "rel-1/bot/big2.py": b"\0" * (300 * 1024 * 1024)}))
+    from bot import updater
+    monkeypatch.setattr(updater, "MAX_EXTRACT_BYTES", 1024)
+    _wire_update(monkeypatch, tmp_path, _zip({"bot/big.py": b"\0" * 1024,
+                                              "bot/big2.py": b"\0" * 1}))
     r = client.post("/api/self-update", json={"force": True})
     assert r.status_code == 502 and "体量异常" in r.json()["error"]
+    assert not (tmp_path / "bot" / "big.py").exists()
+    assert not (tmp_path / "data" / "update_backup").exists()
 
 
 # ---------- 改名映射表 ----------
@@ -270,3 +282,260 @@ def test_inflight_counts_rewrite_and_pipeline(registries, monkeypatch):
     monkeypatch.setattr(writer, "_PARA_RW_PROGRESS", {"p1": {"running": True}})
     monkeypatch.setattr(writer, "_PIPELINE_COUNT", {"n1": 1, "n2": 0})
     assert writer.inflight_books() == ["n1", "p1", "r1"]
+
+
+# ---------- 更新事务：当前项替换失败也必须恢复 ----------
+
+def test_install_staged_rolls_back_item_whose_replace_failed(tmp_path, monkeypatch):
+    from bot import updater
+    root, staging, backup = (tmp_path / name for name in ("root", "staging", "backup"))
+    (root / "bot").mkdir(parents=True)
+    (staging / "bot").mkdir(parents=True)
+    (root / "bot" / "writer.py").write_text("old", encoding="utf-8")
+    (staging / "bot" / "writer.py").write_text("new", encoding="utf-8")
+    real_replace = os.replace
+
+    def fail_install(src, dst):
+        if os.fspath(src).startswith(str(staging)):
+            raise OSError("simulated replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_install)
+    with pytest.raises(OSError, match="simulated"):
+        updater.install_staged(str(staging), str(root), ["bot"], str(backup))
+    assert (root / "bot" / "writer.py").read_text(encoding="utf-8") == "old"
+    assert not (root / "bot" / "writer.py").read_text(encoding="utf-8") == "new"
+
+
+def test_extract_rejects_symlink_before_writing(tmp_path):
+    from bot import updater
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("rel/bot/ok.py", "ok")
+        info = zipfile.ZipInfo("rel/bot/link.py")
+        info.create_system = 3
+        info.external_attr = 0o120777 << 16
+        z.writestr(info, "../../outside")
+    with pytest.raises(RuntimeError, match="符号链接"):
+        updater.extract_zip_bytes(buf.getvalue(), str(tmp_path), ["bot"])
+    assert not (tmp_path / "bot" / "ok.py").exists()
+
+
+def test_download_stops_at_limit(tmp_path, monkeypatch):
+    from bot import updater
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(updater, "MAX_DOWNLOAD_BYTES", 4)
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: Response(b"123456"))
+    with pytest.raises(RuntimeError, match="512MB"):
+        updater._download("https://example.invalid/update.zip", str(tmp_path / "update.zip"))
+    assert (tmp_path / "update.zip").read_bytes() == b""
+
+
+def test_update_guard_blocks_writes_and_allows_self_update(client, monkeypatch):
+    monkeypatch.setattr(appmod, "_UPDATING", True)
+    assert client.post("/api/pause", json={"key": "a"}).status_code == 409
+    assert client.get("/api/status?key=a").status_code != 409
+    lock = threading.Lock()
+    lock.acquire()
+    monkeypatch.setattr(appmod, "_UPDATE_LOCK", lock)
+    try:
+        assert client.post("/api/self-update").json()["code"] == "updating"
+    finally:
+        lock.release()
+
+
+# ---------- 改名链、幻影历史与锁生命周期 ----------
+
+def test_record_rename_compresses_complete_alias_chain(rename_file):
+    writer.record_rename("a", "b")
+    writer.record_rename("b", "c")
+    writer.record_rename("c", "d")
+    assert writer.resolve_key("a") == "d"
+    assert writer.resolve_key("b") == "d"
+    assert writer.resolve_key("c") == "d"
+    assert writer._load_rename_map() == {"a": "d", "b": "d", "c": "d"}
+
+
+def test_rename_map_io_error_is_not_treated_as_corruption(rename_file, monkeypatch):
+    rename_file.write_text('{"a": "b"}', encoding="utf-8")
+    writer._RENAME_MAP_CACHE.update(mtime=None, map={}, bad="")
+    real_open = open
+
+    def denied(path, *args, **kwargs):
+        if os.fspath(path) == str(rename_file):
+            raise PermissionError("denied")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", denied)
+    with pytest.raises(PermissionError, match="denied"):
+        writer._load_rename_map()
+
+
+def test_ghost_merge_failure_keeps_source_directory(tmp_path, monkeypatch):
+    projects = tmp_path / "projects"
+    old, new = projects / "old", projects / "new"
+    old.mkdir(parents=True)
+    new.mkdir()
+    (old / "chat_log.jsonl").write_text("{broken", encoding="utf-8")
+    monkeypatch.setattr(writer, "PROJECTS_DIR", str(projects))
+    monkeypatch.setattr(writer, "_load_rename_map", lambda: {"old": "new"})
+    assert writer.sweep_rename_zombies() == []
+    assert old.is_dir()
+    assert (old / "chat_log.jsonl").read_text(encoding="utf-8") == "{broken"
+
+
+def test_ghost_merge_is_deduplicated_and_atomic(tmp_path, monkeypatch):
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    new.mkdir()
+    row = {"role": "user", "content": "keep me"}
+    (old / "chat_log.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    real_write = safeio.atomic_write_text
+
+    def fail_write(path, text):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(writer, "atomic_write_text", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        writer._merge_ghost_history(str(old), str(new))
+    assert not (new / "chat_log.jsonl").exists()
+    monkeypatch.setattr(writer, "atomic_write_text", real_write)
+    writer._merge_ghost_history(str(old), str(new))
+    writer._merge_ghost_history(str(old), str(new))
+    assert (new / "chat_log.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_release_inflight_does_not_clear_new_owner(registries):
+    old, new = threading.Thread(), threading.Thread()
+    writer.register_inflight("book", old)
+    writer.register_inflight("book", new)
+    writer.release_inflight("book", old)
+    assert writer._RUNNING_THREADS["book"] is new
+    assert "book" in writer.inflight_books()
+    writer.release_inflight("book", new)
+    assert "book" not in writer.inflight_books()
+
+
+def test_book_lock_matches_project_lock(registries, tmp_path, monkeypatch):
+    seen = []
+    real_lock = safeio.path_lock
+
+    def capture(path):
+        lock = real_lock(path)
+        seen.append(lock)
+        return lock
+
+    monkeypatch.setattr(writer, "_project_dir", lambda key: str(tmp_path))
+    monkeypatch.setattr(writer, "path_lock", capture)
+    with writer._acq_book("book"):
+        with writer._acq_book("book"):
+            assert seen[0] is seen[1] is real_lock(str(tmp_path))
+
+
+def test_path_lock_cache_releases_unused_directories(tmp_path):
+    st = tmp_path.stat()
+    key = (st.st_dev, st.st_ino)
+    lock = safeio.path_lock(str(tmp_path))
+    assert safeio.path_lock(str(tmp_path)) is lock
+    del lock
+    gc.collect()
+    assert key not in safeio._PATH_LOCKS
+
+
+# ---------- 剧本恢复与 LLM 追踪 ----------
+
+def test_script_resume_transfers_running_slot_before_return(tmp_path, monkeypatch, registries):
+    projects = tmp_path / "projects"
+    pdir = projects / "script-1"
+    pdir.mkdir(parents=True)
+    (pdir / script_writer.F_PLAN).write_text(json.dumps({
+        "config": {"form": "film"}, "scriptName": "测试剧本", "scenes": [{"id": 1}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(script_writer, "PROJECTS_DIR", str(projects))
+    entered, release = threading.Event(), threading.Event()
+    created = []
+    real_thread = threading.Thread
+
+    class CapturedThread(real_thread):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    def blocked_write(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+
+    monkeypatch.setattr(threading, "Thread", CapturedThread)
+    monkeypatch.setattr(script_writer, "write_scenes", blocked_write)
+    writer._RUNNING_BOOKS.clear()
+    writer._PIPELINE_COUNT.clear()
+    writer.mark_pipeline("script-1", True)
+    try:
+        assert script_writer.resume_project("script-1") is not None
+        assert entered.wait(2)
+        assert "script-1" in writer.inflight_books()
+    finally:
+        release.set()
+        for thread in created:
+            thread.join(timeout=5)
+        writer._PIPELINE_COUNT.clear()
+
+
+def test_recent_calls_reads_only_tail_and_returns_newest_first(tmp_path, monkeypatch):
+    trace = tmp_path / "llm_calls.jsonl"
+    rows = [{"n": i, "payload": "x" * 1000} for i in range(2000)]
+    trace.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(llm, "_TRACE_FILE", str(trace))
+    assert [r["n"] for r in llm.recent_calls(3)] == [1999, 1998, 1997]
+    assert llm._tail_lines(str(trace), 3) == [json.dumps(row) for row in rows[-3:]]
+
+
+def test_tail_lines_keeps_complete_oversized_line(tmp_path):
+    trace = tmp_path / "oversized.jsonl"
+    rows = [{"n": 1, "payload": "x" * 100000}, {"n": 2, "payload": "尾行"}]
+    trace.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
+    assert [json.loads(x) for x in safeio.tail_lines(str(trace), 1)] == [rows[-1]]
+    assert [json.loads(x) for x in safeio.tail_lines(str(trace), 2)] == rows
+
+
+def test_install_staged_reports_failed_rollback(tmp_path, monkeypatch):
+    from bot import updater
+    root, staging, backup = (tmp_path / name for name in ("root", "staging", "backup"))
+    (root / "a").mkdir(parents=True)
+    (staging / "a").mkdir(parents=True)
+    (root / "a" / "old.py").write_text("old", encoding="utf-8")
+    (staging / "a" / "old.py").write_text("new", encoding="utf-8")
+    (root / "bot").mkdir()
+    (staging / "bot").mkdir()
+    (root / "bot" / "writer.py").write_text("old", encoding="utf-8")
+    (staging / "bot" / "writer.py").write_text("new", encoding="utf-8")
+    real_replace = os.replace
+    real_rmtree = shutil.rmtree
+    removals = 0
+
+    def fail_install(src, dst):
+        if os.path.basename(os.fspath(src)) == "bot":
+            raise OSError("install failed")
+        return real_replace(src, dst)
+
+    def fail_rollback_remove(path, *args, **kwargs):
+        nonlocal removals
+        if os.fspath(path) == str(root / "a"):
+            removals += 1
+            if removals == 2:
+                raise PermissionError("rollback denied")
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", fail_install)
+    monkeypatch.setattr(shutil, "rmtree", fail_rollback_remove)
+    with pytest.raises(updater.UpdateRollbackError) as caught:
+        updater.install_staged(str(staging), str(root), ["a", "bot"], str(backup))
+    assert caught.value.failures and "rollback denied" in str(caught.value)
+    assert (backup / "a" / "old.py").read_text(encoding="utf-8") == "old"

@@ -806,7 +806,10 @@ def deliberate(text: str, ctx: dict) -> dict | None:
                 {"role": "user", "content": text}]
         raw = llm.chat_json(msgs, cfg=_book_cfg_from_ctx(ctx), stage="planning", agent="chief",
                             temperature=0.2, use_cache=False)
-    except Exception:
+    except Exception as e:
+        from . import providers as _providers
+        if isinstance(e, _providers.ProviderError):
+            raise
         return None
     if not isinstance(raw, dict):
         return None

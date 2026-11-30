@@ -13,6 +13,7 @@
 6. 前端日志带按内容刷新，不再用失效的「数组长度」判据。
 """
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -119,30 +120,35 @@ def test_resume_script_returns_job_and_logs_before_thread(env, monkeypatch):
     from bot import script_writer
 
     calls = {}
+    release = threading.Event()
 
     def fake_resume(key, batch_size=None):
         calls["key"] = key
+        release.wait(2)
         return script_writer.get_project(key)
 
     monkeypatch.setattr(script_writer, "resume_project", fake_resume)
-    r = env["client"].post("/api/resume", json={"key": SCRIPT})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["ok"] is True and body["started"] is True
-    job = body["job"]
-    assert job["kind"] == "resume"
-    assert job["worker_label"] == "剧本引擎"
-    assert job["finished"] is False
+    try:
+        r = env["client"].post("/api/resume", json={"key": SCRIPT})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True and body["started"] is True
+        job = body["job"]
+        assert job["kind"] == "resume"
+        assert job["worker_label"] == "剧本引擎"
+        assert job["finished"] is False
 
-    # 日志在接口返回时已经落盘（不等后台线程）
-    log = (env["root"] / SCRIPT / "运行日志.txt").read_text(encoding="utf-8")
-    assert "▶" in log and "正在恢复创作" in log
+        # 日志在接口返回时已经落盘（不等后台线程）
+        log = (env["root"] / SCRIPT / "运行日志.txt").read_text(encoding="utf-8")
+        assert "▶" in log and "正在恢复创作" in log
 
-    for _ in range(60):
-        if calls:
-            break
-        time.sleep(0.02)
-    assert calls.get("key") == SCRIPT
+        for _ in range(60):
+            if calls:
+                break
+            time.sleep(0.02)
+        assert calls.get("key") == SCRIPT
+    finally:
+        release.set()
 
 
 def test_resume_script_already_running_still_reports(env, monkeypatch):

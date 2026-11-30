@@ -1391,6 +1391,86 @@ def _exec_cancel_task(key, params):
             f"之后的章节不会再开新轮。")
 
 
+def _chat_health_check(proj, key, name):
+    if str(key)[:2] in ("s_", "p_", "e_", "t_", "c_", "n_", "k_", "o_"):
+        return "体检目前针对小说章节；其他文体可以直接说「检查全文」走对应审校。"
+    try:
+        report = writer.book_health.preflight(proj, "作者手动体检")
+    except Exception as e:
+        return f"⚠️ 体检失败：{e}"
+    audit = report.get("audit") or {}
+    repair = report.get("repair") or {}
+    fixed = len(repair.get("repaired") or [])
+    left = {"字数不足": len(audit.get("short") or []),
+            "结尾截断": len(audit.get("truncated") or []),
+            "说明文字": len(audit.get("meta") or []),
+            "缺文件": len(audit.get("missing") or [])}
+    left = {k: v for k, v in left.items() if v}
+    extra = []
+    try:
+        from bot import canon
+        data = report.get("canon") or {}
+        if data:
+            extra.append(canon.brief(data))
+    except Exception:
+        pass
+    try:
+        from bot import engine_check
+        data = engine_check.scan(proj)
+        if data.get("counts", {}).get("high") or data.get("counts", {}).get("warn"):
+            extra.append(engine_check.brief(data))
+    except Exception:
+        pass
+    tail = ("\n" + "\n".join("· " + x for x in extra)) if extra else ""
+    if not fixed and not left:
+        return (f"✅ 《{name}》体检通过：{audit.get('total', 0)} 章正文完整，"
+                "没有字数不足、截断或说明文字。" + tail)
+    message = f"🩺 《{name}》体检完成："
+    if fixed:
+        message += f"已从版本库还原 {fixed} 章；"
+    if left:
+        message += "仍需处理 " + "、".join(f"{k} {v} 章" for k, v in left.items()) + "。"
+        message += "说「把字数不足和结尾截断的章节补好」我就按原情节逐章补足/收尾。"
+    else:
+        message += "其余章节完整。"
+    return message + tail
+
+
+def _chat_retrofit(proj, key, name, intent):
+    if str(key)[:2] in ("s_", "p_", "e_", "t_", "c_", "n_", "k_", "o_"):
+        return "⚠️ 旧书整改目前只支持小说。"
+    try:
+        from bot import retrofit
+        report = retrofit.run(proj, quiet=True)
+    except Exception as e:
+        return f"⚠️ 旧书整改扫描失败：{e}"
+    top = report.get("surgical") or []
+    lines = [f"🧾 《{name}》旧书整改方案（已写 {report.get('chapters', 0)} 章 / 约 {report.get('words', 0)} 字）",
+             f"· 书名：{(report.get('title_coverage') or 0):.0%} 的章提到书名关键词 → {report.get('title_decision')}。{report.get('title_fix')}",
+             f"· 建议先改 {len(top)} 章（按顺序）："]
+    for i, item in enumerate(top[:10], 1):
+        tier = {1: "①字数", 2: "②低分", 3: "③引擎", 4: "④文书", 5: "⑤章卡"}.get(item["tier"], "")
+        lines.append(f"  {i}. 第{item['n']}章 {tier}：{'；'.join((item.get('reasons') or [])[:2])[:70]}")
+    lines.append(f"完整清单见 {retrofit.REPORT_MD}。")
+    if intent == "retrofit_rewrite":
+        execute = [x["n"] for x in top if x["tier"] != 5][:20]
+        if not execute:
+            return "\n".join(lines) + "\n（没有可重写的章；⑤类请先补章卡规划。）"
+        writer.supersede_rewrites(key)
+        writer.clear_pause(key)
+        writer.start_task(
+            key, "rewrite", f"旧书整改《{name}》（先改 {len(execute)} 章）",
+            execute,
+            batch=lambda todo: writer.run_parallel_rewrite(
+                key, chapters=todo, workers=3, max_rounds=2, target=75),
+            params={"workers": 3, "max_rounds": 2, "target": 75, "mode": "retrofit"})
+        lines.append(f"⚡ 已启动这 {len(execute)} 章的外科手术式重写：每章改稿分必须高于原稿，"
+                     "否则自动回滚；全书不动。")
+    else:
+        lines.append("要执行，点「旧书整改并改写」或说「按这份清单改」。")
+    return "\n".join(lines)
+
+
 def _chat_attached(s, proj, msg):
     """attached 分支路由：待选书名/数字采纳 → @Agent → 总编辑理解并派活；
     总编辑不可用时回退标题规则/规划器/NLU/即时队列。"""
@@ -1510,84 +1590,10 @@ def _chat_attached(s, proj, msg):
                     f"（首页的『直接开聊』入口，或说一句「我想写一本XX」）。\n"
                     f"要继续《{name}》直接说「继续」或提要求；要另开新书也可以点左侧『新建作品』走向导。")
         if intent == "health_check":
-            if str(key)[:2] in ("s_", "p_", "e_", "t_", "c_", "n_", "k_", "o_"):
-                return "体检目前针对小说章节；其他文体可以直接说「检查全文」走对应审校。"
-            try:
-                _rep = writer.book_health.preflight(proj, "作者手动体检")
-            except Exception as e:
-                return f"⚠️ 体检失败：{e}"
-            _a = _rep.get("audit") or {}
-            _rr = _rep.get("repair") or {}
-            _fixed = len(_rr.get("repaired") or [])
-            _left = {"字数不足": len(_a.get("short") or []),
-                     "结尾截断": len(_a.get("truncated") or []),
-                     "说明文字": len(_a.get("meta") or []),
-                     "缺文件": len(_a.get("missing") or [])}
-            _left = {k: v for k, v in _left.items() if v}
-            _extra = []
-            try:
-                from bot import canon as _canon
-                _cd = _rep.get("canon") or {}
-                if _cd:
-                    _extra.append(_canon.brief(_cd))
-            except Exception:
-                pass
-            try:
-                from bot import engine_check as _eng
-                _ed = _eng.scan(proj)
-                if _ed.get("counts", {}).get("high") or _ed.get("counts", {}).get("warn"):
-                    _extra.append(_eng.brief(_ed))
-            except Exception:
-                pass
-            _tail = ("\n" + "\n".join("· " + x for x in _extra)) if _extra else ""
-            if not _fixed and not _left:
-                return (f"✅ 《{name}》体检通过：{_a.get('total', 0)} 章正文完整，"
-                        f"没有字数不足、截断或说明文字。" + _tail)
-            _msg = f"🩺 《{name}》体检完成："
-            if _fixed:
-                _msg += f"已从版本库还原 {_fixed} 章；"
-            if _left:
-                _msg += "仍需处理 " + "、".join(f"{k} {v} 章" for k, v in _left.items()) + "。"
-                _msg += "说「把字数不足和结尾截断的章节补好」我就按原情节逐章补足/收尾。"
-            else:
-                _msg += "其余章节完整。"
-            return _msg + _tail
+            return _chat_health_check(proj, key, name)
 
         if intent in ("retrofit_scan", "retrofit_rewrite"):
-            if str(key)[:2] in ("s_", "p_", "e_", "t_", "c_", "n_", "k_", "o_"):
-                return "⚠️ 旧书整改目前只支持小说。"
-            try:
-                from bot import retrofit as _retro
-                _rd = _retro.run(proj, quiet=True)
-            except Exception as e:
-                return f"⚠️ 旧书整改扫描失败：{e}"
-            _top = (_rd.get("surgical") or [])
-            _lines = [f"🧾 《{name}》旧书整改方案（已写 {_rd.get('chapters', 0)} 章 / "
-                      f"约 {_rd.get('words', 0)} 字）",
-                      f"· 书名：{( _rd.get('title_coverage') or 0):.0%} 的章提到书名关键词 → "
-                      f"{_rd.get('title_decision')}。{_rd.get('title_fix')}",
-                      f"· 建议先改 {len(_top)} 章（按顺序）："]
-            for i, x in enumerate(_top[:10], 1):
-                tier = {1: "①字数", 2: "②低分", 3: "③引擎", 4: "④文书", 5: "⑤章卡"}.get(x["tier"], "")
-                _lines.append(f"  {i}. 第{x['n']}章 {tier}：{'；'.join((x.get('reasons') or [])[:2])[:70]}")
-            _lines.append(f"完整清单见 {_retro.REPORT_MD}。")
-            if intent == "retrofit_rewrite":
-                _exec = [x["n"] for x in _top if x["tier"] != 5][:20]
-                if not _exec:
-                    return "\n".join(_lines) + "\n（没有可重写的章；⑤类请先补章卡规划。）"
-                writer.supersede_rewrites(key)
-                writer.clear_pause(key)
-                writer.start_task(
-                    key, "rewrite", f"旧书整改《{name}》（先改 {len(_exec)} 章）",
-                    _exec,
-                    batch=lambda todo: writer.run_parallel_rewrite(
-                        key, chapters=todo, workers=3, max_rounds=2, target=75),
-                    params={"workers": 3, "max_rounds": 2, "target": 75, "mode": "retrofit"})
-                _lines.append(f"⚡ 已启动这 {len(_exec)} 章的外科手术式重写：每章改稿分必须高于原稿，"
-                              f"否则自动回滚；全书不动。")
-            else:
-                _lines.append("要执行，点「旧书整改并改写」或说「按这份清单改」。")
-            return "\n".join(_lines)
+            return _chat_retrofit(proj, key, name, intent)
 
         if intent in ("report_status", "show_outline", "audit", "export", "new_project", "pause"):
             intent = {"report_status": "query_status", "show_outline": "query_outline",
@@ -2415,11 +2421,12 @@ def api_provider_delete(pid: str):
 def api_provider_set_default(pid: str):
     try:
         r = providers.set_default(pid)
-        kind = next((p.get("kind") for p in providers.load_data()["providers"] if p.get("id") == pid), "text")
+        data = providers.load_data()
+        kind = next((p.get("kind") for p in data["providers"] if p.get("id") == pid), "text")
         syslog_mod.log_event("provider", "设为默认", {"id": pid}, f"把「{pid}」设为默认供应商")
         return {"ok": True, "provider_id": r, "kind": kind,
-                "default_provider": r if kind == "text" else "",
-                "default_image_provider": r if kind == "image" else ""}
+                "default_provider": r if kind == "text" else (data.get("default_provider") or ""),
+                "default_image_provider": r if kind == "image" else (data.get("default_image_provider") or "")}
     except providers.ProviderError as e:
         return _prov_err(e)
 
@@ -2946,7 +2953,7 @@ def _api_create(payload: dict):
                     best = _user_name
                 else:
                     best = str(titles[0].get("title") or _provisional)
-                newkey = writer.pick_title(base, best) or base
+                newkey = writer.pick_title(base, best, autostart=False) or base
                 proj = writer.Project(writer._project_dir(newkey), newkey)
                 plan = proj.plan() or {}
                 meta = plan.get("meta") or {}
@@ -2956,6 +2963,7 @@ def _api_create(payload: dict):
                 meta["planning_running"] = False
                 plan["meta"] = meta
                 proj.save_plan(plan)
+                writer.start_writing(proj, batch_size=(plan.get("config") or {}).get("batch_size"))
                 proj.log(f"✅ 极速模式：自动定名《{best}》并开始创作")
             elif title:
                 plan["meta"] = meta
@@ -3429,8 +3437,31 @@ _UPDATE_SYNC = [
     ".github", "Dockerfile", "docker-compose.yml", ".dockerignore",
 ]
 
+_UPDATE_LOCK = threading.Lock()
+_UPDATING = False
+
+
+@app.middleware("http")
+async def _update_maintenance_guard(request: Request, call_next):
+    if _UPDATING and request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path != "/api/self-update":
+        return JSONResponse({"error": "正在更新，请稍后再试", "code": "updating"}, status_code=409)
+    return await call_next(request)
+
+
 @app.post("/api/self-update")
 def api_self_update(payload: dict | None = None):
+    global _UPDATING
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return JSONResponse({"error": "更新正在进行中，请勿重复提交", "code": "updating"}, status_code=409)
+    _UPDATING = True
+    try:
+        return _api_self_update_impl(payload)
+    finally:
+        _UPDATING = False
+        _UPDATE_LOCK.release()
+
+
+def _api_self_update_impl(payload: dict | None = None):
     """一键自更新：下载 GitHub 最新 release 源码 → 白名单覆盖 → 返回需重启。
     v4.28.0：桌面版（PyInstaller 冻结包）源码覆盖无效——改走 overlay 更新：
     下载新版代码包解压到数据目录 runtime 层，重启进程即从新代码启动（v4.29.0）。
@@ -3442,7 +3473,12 @@ def api_self_update(payload: dict | None = None):
                              "code": "busy", "busy": _busy}, status_code=409)
     if os.environ.get("YIMU_DESKTOP") == "1" or getattr(sys, "frozen", False):
         from bot import updater as _upd
-        res = _upd.desktop_update()
+        try:
+            res = _upd.desktop_update()
+        except Exception as e:
+            rollback = isinstance(e, _upd.UpdateRollbackError)
+            suffix = "" if rollback else "；旧 runtime 未被覆盖"
+            return JSONResponse({"error": f"桌面更新失败（{type(e).__name__}）：{e}{suffix}"}, status_code=500)
         if res.get("updated"):
             res["need_restart"] = True
         return res
@@ -3472,73 +3508,35 @@ def api_self_update(payload: dict | None = None):
             return [0]
     if not remote or _vk(remote) <= _vk(local):
         return {"ok": True, "updated": False, "version": local, "msg": f"已是最新版本 v{local}"}
-    # 2. 下载 zipball（tag）
+    # 2. 下载 zipball（tag）；读取时即限额，避免异常大包耗尽内存。
     try:
+        from bot import updater as _upd
         url = f"https://api.github.com/repos/{repo}/zipball/v{remote}"
-        blob = _gh_fetch(url, token=token, timeout=120, retries=2, binary=True)
+        blob = _gh_fetch(url, token=token, timeout=120, retries=2, binary=True,
+                         max_bytes=_upd.MAX_DOWNLOAD_BYTES)
     except Exception as e:
         return JSONResponse({"error": f"下载新版本失败（{type(e).__name__}）"}, status_code=502)
-    # 3. 解压并白名单覆盖
+    # 3. 安全解压到同盘暂存目录，再事务式替换；任一失败自动回滚已覆盖项。
     root = ROOT
     backup_dir = os.path.join(root, "data", "update_backup", f"v{local}-{int(time.time())}")
-    replaced = 0
     try:
-        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
-            names = zf.namelist()
-            if not names:
-                return JSONResponse({"error": "压缩包为空"}, status_code=502)
-            top = names[0].split("/")[0] + "/"
-            # v5.9.1：动盘之前先校验每一个将落盘的路径——条目名带 .. 或绝对路径时
-            # os.path.join 会写到安装目录之外（zip-slip）。任何一条越界即整体拒绝，
-            # 此时备份都还没做，原版本分毫未动。
-            _root_real = os.path.realpath(root)
-            _total = 0
-            for item in _UPDATE_SYNC:
-                for n in names:
-                    if not n.startswith(top + item + "/") or n.endswith("/"):
-                        continue
-                    info = zf.getinfo(n)
-                    _total += max(0, info.file_size)
-                    _t = os.path.realpath(os.path.join(root, n[len(top):]))
-                    if os.path.commonpath([_root_real, _t]) != _root_real:
-                        return JSONResponse(
-                            {"error": f"更新包路径越界，已拒绝安装（{n[len(top):][:120]}）"}, status_code=502)
-            if _total > 512 * 1024 * 1024:
-                return JSONResponse({"error": "更新包解压后体量异常，已拒绝安装"}, status_code=502)
-            # 先备份当前版本的关键源码（可回滚）
-            os.makedirs(backup_dir, exist_ok=True)
-            for item in _UPDATE_SYNC:
-                src = os.path.join(root, item)
-                if os.path.exists(src):
-                    dst = os.path.join(backup_dir, item)
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    if os.path.isfile(src):
-                        shutil.copy2(src, dst)
-                    else:
-                        shutil.copytree(src, dst, dirs_exist_ok=True)
-            # 覆盖
-            for item in _UPDATE_SYNC:
-                prefix = top + item
-                # v4.15.17 修复：文件/目录判断不能用扩展名（Dockerfile 等无扩展名文件
-                # 会被当目录 → 对已存在文件 makedirs → FileExistsError）；按 zip 内子路径判断。
-                is_dir = any(n.startswith(prefix + "/") for n in names)
-                if is_dir:
-                    os.makedirs(os.path.join(root, item), exist_ok=True)
-                    for n in names:
-                        if not n.startswith(prefix + "/") or n.endswith("/"):
-                            continue
-                        rel = n[len(top):]
-                        target = os.path.join(root, rel)
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        with zf.open(n) as fsrc, open(target, "wb") as fdst:
-                            fdst.write(fsrc.read())
-                    replaced += 1
-                elif prefix in names:
-                    with zf.open(prefix) as fsrc, open(os.path.join(root, item), "wb") as fdst:
-                        fdst.write(fsrc.read())
-                    replaced += 1
+        import tempfile as _tf
+        with _tf.TemporaryDirectory(prefix=".update-", dir=root) as staging:
+            count = _upd.extract_zip_bytes(blob, staging, _UPDATE_SYNC)
+            if not count:
+                raise RuntimeError("更新包没有白名单代码")
+            _upd._validate_staging(staging)
+            try:
+                replaced_items = _upd.install_staged(staging, root, _UPDATE_SYNC, backup_dir)
+            except Exception as e:
+                if isinstance(e, _upd.UpdateRollbackError):
+                    error = f"代码覆盖失败（{type(e.original).__name__}）：{e.original}；{e}"
+                else:
+                    error = f"代码覆盖失败（{type(e).__name__}）：{e}；已回滚原版本，备份在 {backup_dir}"
+                return JSONResponse({"error": error}, status_code=500)
+            replaced = len(replaced_items)
     except Exception as e:
-        return JSONResponse({"error": f"解压覆盖失败（{type(e).__name__}），已保留原版本；备份在 {backup_dir}"}, status_code=500)
+        return JSONResponse({"error": f"更新包校验失败（{type(e).__name__}）：{e}"}, status_code=502)
     new_version = version.current()
     return {"ok": True, "updated": True, "from": local, "to": new_version,
             "replaced": replaced, "need_restart": True,
@@ -3575,7 +3573,16 @@ def _original_server_args() -> tuple[str, list[str]]:
                 reload_args.append(argv[i])
         i += 1
     if not host:
-        host = os.environ.get("YIMU_HOST") or ("0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1")
+        host = (os.environ.get("UVICORN_HOST") or os.environ.get("YIMU_HOST")
+                or ("0.0.0.0" if os.path.exists("/.dockerenv") else "127.0.0.1"))
+    reload_env = str(os.environ.get("UVICORN_RELOAD") or "").strip().lower()
+    if reload_env in {"1", "true", "yes", "on"} and "--reload" not in reload_args:
+        reload_args.append("--reload")
+    reload_dirs = os.environ.get("UVICORN_RELOAD_DIR") or os.environ.get("UVICORN_RELOAD_DIRS")
+    if reload_dirs and not any(a == "--reload-dir" or a.startswith("--reload-dir=") for a in reload_args):
+        for item in re.split(r"[,:;]", reload_dirs):
+            if item.strip():
+                reload_args.extend(["--reload-dir", item.strip()])
     return host, reload_args
 
 
@@ -3603,7 +3610,8 @@ def api_restart(request: Request, payload: dict | None = None):
     if _sys.platform == "win32":
         _sp.Popen(_uv, cwd=ROOT, creationflags=_sp.CREATE_NEW_PROCESS_GROUP | _sp.DETACHED_PROCESS)
     else:
-        _sh = [ "/bin/bash", "-c", f"sleep 2.5; exec {' '.join(_uv)}" ]
+        _sh = [_sys.executable, "-c",
+               "import os,sys,time; time.sleep(2.5); os.execv(sys.argv[1], sys.argv[1:])", *_uv]
         _sp.Popen(_sh, cwd=ROOT, start_new_session=True,
                   stdout=open(os.path.join(ROOT, "nb46831.log"), "ab"), stderr=_sp.STDOUT)
     if _reload:
@@ -3612,7 +3620,10 @@ def api_restart(request: Request, payload: dict | None = None):
         _ppid = os.getppid()
         if _ppid > 1:
             try:
-                os.kill(_ppid, 15)
+                _cmd = _sp.run(["ps", "-p", str(_ppid), "-o", "command="],
+                               capture_output=True, text=True, timeout=2).stdout
+                if "uvicorn" in _cmd.lower():
+                    os.kill(_ppid, 15)
             except OSError:
                 pass
     threading.Timer(0.6, lambda: os._exit(0)).start()
@@ -4182,7 +4193,8 @@ def api_diagnostics_export(payload: dict = None):
                     headers={"Content-Disposition": f"attachment; filename=yimu-lit-diagnostics-{scope}.txt"})
 
 
-def _gh_fetch(url: str, token: str | None = None, timeout: int = 15, retries: int = 3, binary: bool = False):
+def _gh_fetch(url: str, token: str | None = None, timeout: int = 15, retries: int = 3,
+              binary: bool = False, max_bytes: int | None = None):
     """v4.16.4：GitHub 请求重试——大陆网络到 api.github.com 间歇性抖动（实测 3 连发失败 1 次），
     此前单次失败直接报「联网错误」。binary=True 返回 bytes。"""
     import urllib.request as _ur
@@ -4192,7 +4204,14 @@ def _gh_fetch(url: str, token: str | None = None, timeout: int = 15, retries: in
             req = _ur.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "yimu-lit",
                                             **({"Authorization": f"Bearer {token}"} if token else {})})
             with _ur.urlopen(req, timeout=timeout) as r:
-                return r.read() if binary else json.load(r)
+                if not binary:
+                    return json.load(r)
+                if max_bytes is None:
+                    return r.read()
+                data = r.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError("下载内容超过大小上限")
+                return data
         except Exception as e:
             last = e
             time.sleep(1.2 * (i + 1))
@@ -5191,25 +5210,23 @@ def _nonnovel_set_paused(key, paused: bool) -> bool:
     if proj is None:
         return False
     try:
-        pl = proj.plan() or {}
-    except Exception:
-        return False
-    if not pl:
-        return False
-    meta = pl.setdefault("meta", {})
-    meta["paused"] = bool(paused)
-    if paused:
-        meta["pausedReason"] = "pause_requested"
-        if pl.get("status") in ("in_progress", "writing", "planning"):
-            pl["status"] = "paused"
-    else:
-        if meta.get("pausedReason") == "pause_requested":
-            meta.pop("pausedReason", None)
-        if pl.get("status") == "paused":
-            pl["status"] = "in_progress"
-    try:
-        proj.save_plan(pl)
-        return True
+        with proj.lock:
+            pl = proj.plan() or {}
+            if not pl:
+                return False
+            meta = pl.setdefault("meta", {})
+            meta["paused"] = bool(paused)
+            if paused:
+                meta["pausedReason"] = "pause_requested"
+                if pl.get("status") in ("in_progress", "writing", "planning"):
+                    pl["status"] = "paused"
+            else:
+                if meta.get("pausedReason") == "pause_requested":
+                    meta.pop("pausedReason", None)
+                if pl.get("status") == "paused":
+                    pl["status"] = "in_progress"
+            proj.save_plan(pl)
+            return True
     except Exception:
         return False
 
@@ -5712,15 +5729,20 @@ def api_status(key: str):
     if _jv:
         st.update(_jv)
     _act = (_jv.get("activity") or {}) if _jv else {}
-    # 显式暂停优先于任务档案：暂停请求到线程真正退出之间，档案仍可能显示 running。
+    _actual_running = bool(st.get("running"))
+    # 暂停是请求位：当前章节收尾期间仍是真实在途，不能谎报「未运行」。
     if _status_meta.get("paused"):
-        st["running"] = False
+        st["running"] = _actual_running
         st["paused"] = True
-        if _status_meta.get("pausedReason"):
+        if _actual_running:
+            st["pausedReason"] = "pause_requested"
+        elif _status_meta.get("pausedReason"):
             st["pausedReason"] = _status_meta["pausedReason"]
     elif _act.get("status") == "paused":
-        st["running"] = False
+        st["running"] = _actual_running
         st["paused"] = True
+        if _actual_running:
+            st["pausedReason"] = "pause_requested"
     elif _act.get("status") == "running":
         st["running"] = True
         st["paused"] = False
@@ -5857,7 +5879,10 @@ def api_express_write(payload: dict):
             finally:
                 writer.mark_pipeline(key, False)
 
-        writer.mark_pipeline(key, True)   # 先置标记，响应返回时前端就能看到「创作中」
+        if not writer.claim_pipeline(key):
+            return _job_payload(key, {"ok": True, "mode": "express", "express": True,
+                    "running": True, "paused": False, "state": "in_progress",
+                    "msg": "创作线程继续运行，进度见工作台运行日志。"}, started=False)
         # v4.33.1：起线程前登记，点「极速续写」也立刻有「谁在工作」反馈
         _job_start(key, kind="express", detail="⚡ 极速续写启动，正在准备剩余的场次…")
         try:
@@ -7294,7 +7319,11 @@ def api_parallel_write(payload: dict):
             _PARALLEL_RUNNING[key] = {"running": False, "result": "ok", "workers": nworkers}
         except Exception as e:
             _PARALLEL_RUNNING[key] = {"running": False, "result": {"error": str(e)}, "workers": nworkers}
-    threading.Thread(target=_job, daemon=True).start()
+        finally:
+            writer.release_inflight(key, threading.current_thread())
+    th = threading.Thread(target=_job, daemon=True)
+    writer.register_inflight(key, th)
+    th.start()
     return {"ok": True, "running": True, "workers": nworkers,
             "msg": f"⚡ 并行创作中：先熔炼总架构，{nworkers} 个 Agent 分章齐写（写完一个立即取下一章）"}
 
@@ -7351,7 +7380,10 @@ def api_one_shot(payload: dict):
             proj.log("⚠️ 一键完稿中断：" + str(e))
         finally:
             writer.one_shot_end(key)   # v0.7：释放驱动标记（无论成败，恢复成书自动门控）
-    threading.Thread(target=_job, daemon=True).start()
+            writer.release_inflight(key, threading.current_thread())
+    th = threading.Thread(target=_job, daemon=True)
+    writer.register_inflight(key, th)
+    th.start()
     return {"ok": True, "running": True,
             "msg": "✨ 一键完稿启动：熔炼→写剩余→逐章评分→不达标自动重写→放行门禁（全程看对话区「本书在干什么」活动卡）"}
 
@@ -7662,9 +7694,11 @@ async def api_chapter_selection_ai(request: Request):
         "chapter_no": n if isinstance(n, int) else None,
     }
     try:
-        ctx["cfg"] = (_get_project(key).plan() or {}).get("config") or {}
-    except Exception:
-        ctx["cfg"] = None
+        ctx["cfg"] = writer._book_cfg(key) if key else {}
+    except FileNotFoundError:
+        return JSONResponse({"error": "作品不存在或已被删除"}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
 
     import asyncio as _asyncio
     import queue as _queue

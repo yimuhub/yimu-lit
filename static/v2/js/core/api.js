@@ -593,6 +593,7 @@ export const api = {
   bookAgents: (key) => request('/api/book-agents', { query: { key } }),
   setBookAgents: (payload) => request('/api/book-agents', jsonBody(payload)),
   selfUpdate: (opts = {}) => request('/api/self-update', { ...jsonBody(opts && opts.force ? { force: true } : {}), timeout: 180000 }),
+  restart: (opts = {}) => request('/api/restart', { ...jsonBody(opts && opts.force ? { force: true } : {}), timeout: 30000 }),
   branchBook: (key, chapter) => request('/api/branch', { ...jsonBody({ key, chapter }), timeout: 60000 }),
   chapterNamesBackfill: (key) => request('/api/chapter-names/backfill', { ...jsonBody({ key }), timeout: 20000 }),
   bookSkills: (key) => request('/api/book-skills', { query: { key } }),

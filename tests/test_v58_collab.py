@@ -412,7 +412,7 @@ def test_collab_review_api_toggle(monkeypatch, tmp_path):
     assert _meta(proj).get("collab_review") is True
     r2 = c.get("/api/collab-review", params={"key": KEY})
     assert r2.json()["enabled"] is True and r2.json()["awaiting"] == 0
-    r3 = c.post("/api/collab-review", json={"key": KEY, "enabled": False})
+    c.post("/api/collab-review", json={"key": KEY, "enabled": False})
     assert _meta(proj).get("collab_review") is False
     # 不存在的书 → 404
     assert c.get("/api/collab-review", params={"key": "no-such-book"}).status_code == 404
@@ -439,7 +439,7 @@ def test_write_mode_dispatch_collab_next(monkeypatch, tmp_path):
     _stub_engine(monkeypatch)
     writer._write_loop(proj, batch_size="all")
     _sync_write_thread(monkeypatch)
-    out = appmod._chat_attached(_session(), proj, "继续")
+    appmod._chat_attached(_session(), proj, "继续")
     assert _wait_idle(os.path.basename(proj.path))
     chs = {c["chapterNumber"]: c for c in _plan(proj)["chapters"]}
     assert chs[2]["status"] == "completed"

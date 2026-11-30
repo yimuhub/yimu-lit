@@ -29,7 +29,7 @@ import './core/writestats-client.js'; /* v5.2.0：码字统计监听（自安装
    **改了 static/v2/css/*.css 就要把这个数字 +1**，否则老用户浏览器拿的是
    缓存里的旧样式（HTML 里的 ?v= 变了、懒加载的 CSS 没变，会出现半新半旧）。
    tests/test_v4232_assets.py 会检查它与 index.html 是否一致。 */
-const CSS_V = '342';
+const CSS_V = '343';
 
 const els = {
   app: document.getElementById('app'),
@@ -139,9 +139,13 @@ async function resolveMedium(key) {
    v4.24.16 修复切书竞态：①inflight 按 name+key 维度去重——此前旧书的在途请求会挡住
    新书的同名刷新（新书页面长期显示旧书数据）；②await 返回后校验 currentKey——
    用户已切书时旧响应直接丢弃，不再把旧书数据 patch 进新书的 plan/lore/refs/work。 */
+const refreshAgain = new Set();
 async function guardedRefresh(name, key, { requireKey = true, loader, onOk, onMissing = null, errorKey, errorFallback }) {
   const inflightKey = `${name}:${key || ''}`;
-  if (inflight.has(inflightKey)) return;
+  if (inflight.has(inflightKey)) {
+    refreshAgain.add(inflightKey);
+    return;
+  }
   if (requireKey && !key) return;
   inflight.add(inflightKey);
   try {
@@ -154,10 +158,14 @@ async function guardedRefresh(name, key, { requireKey = true, loader, onOk, onMi
     else patch(errorKey, errorText(err, errorFallback));
   } finally {
     inflight.delete(inflightKey);
+    if (refreshAgain.delete(inflightKey) && (!requireKey || store.get().currentKey === key)) {
+      queueMicrotask(() => guardedRefresh(name, key, { requireKey, loader, onOk, onMissing, errorKey, errorFallback }));
+    }
   }
   syncShell(store.get());
 }
 
+let modelRequestSeq = 0;
 const ctx = {
   navigate,
   /* v4.24.12：当前打开的作品 key。创作状态按钮等工厂在 work 尚未并库时靠它定位作品，
@@ -282,30 +290,47 @@ const ctx = {
     const key = store.get().currentKey;
     const pid = providerId || '';
     const mid = model || '';
+    const seq = ++modelRequestSeq;
     if (key) {
       try {
         const res = await request('/api/book-model', {
           method: 'POST',
           body: { key, provider_id: pid, model: mid }
         });
+        if (seq !== modelRequestSeq || store.get().currentKey !== key) return;
         patchUi({ providerId: pid || null, model: mid || null });
         persistModelChoice(pid, mid);
+        if (res && res.bound) {
+          patch('work', {
+            ...(store.get().work || {}),
+            model_bound: true,
+            model: res.model || mid,
+            model_provider_id: res.provider_id || pid,
+            model_unavailable: false,
+            model_note: ''
+          });
+        }
         toast((res && res.msg) || `本书已绑定 ${pid} · ${mid}，创作全程使用`,
               { tone: 'success', duration: 3200 });
-        if (ctx.refreshWork) ctx.refreshWork();   // work.model 绑定值刷新顶栏/右栏显示
+        if (ctx.refreshWork) ctx.refreshWork();
       } catch (err) {
+        if (seq !== modelRequestSeq || store.get().currentKey !== key) return;
         toast(errorText(err, '本书模型绑定失败'), { tone: 'danger', duration: 4600 });
-        syncShell(store.get(), true);   // 选中态保持原样：失败绝不偷改 UI
+        syncShell(store.get(), true);
         return;
       }
     } else {
       try {
-        await api.globalModelSet({ provider_id: pid, model: mid });
+        const res = await api.globalModelSet({ provider_id: pid, model: mid });
+        if (seq !== modelRequestSeq || store.get().currentKey) return;
         patchUi({ providerId: pid || null, model: mid || null });
+        if (res && res.default_provider) patch('models', { default_provider: res.default_provider });
         persistModelChoice(pid, mid);
         toast(`全局默认模型已设为 ${pid} · ${mid}，新作品将用它创作`,
               { tone: 'success', duration: 2600 });
+        await ctx.refreshModels();
       } catch (err) {
+        if (seq !== modelRequestSeq || store.get().currentKey) return;
         toast(errorText(err, '全局默认模型设置失败'), { tone: 'danger', duration: 4600 });
         syncShell(store.get(), true);
         return;
@@ -317,18 +342,29 @@ const ctx = {
   async unbindBookModel() {
     const key = store.get().currentKey;
     if (!key) return false;
+    const seq = ++modelRequestSeq;
     try {
       const res = await request('/api/book-model', {
         method: 'POST',
         body: { key, provider_id: '', model: '' }
       });
+      if (seq !== modelRequestSeq || store.get().currentKey !== key) return false;
       clearModelChoice();
+      patch('work', {
+        ...(store.get().work || {}),
+        model_bound: false,
+        model: '',
+        model_provider_id: '',
+        model_unavailable: false,
+        model_note: ''
+      });
       toast((res && res.msg) || '已解除本书绑定，创作回落全局默认模型',
             { tone: 'success', duration: 3200 });
       if (ctx.refreshWork) ctx.refreshWork();
       syncShell(store.get(), true);
       return true;
     } catch (err) {
+      if (seq !== modelRequestSeq || store.get().currentKey !== key) return false;
       toast(errorText(err, '解除本书绑定失败'), { tone: 'danger', duration: 4600 });
       syncShell(store.get(), true);
       return false;

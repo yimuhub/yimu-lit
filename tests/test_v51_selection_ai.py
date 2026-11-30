@@ -154,7 +154,7 @@ def test_selection_ai_route_streams_sse(monkeypatch, client):
     monkeypatch.setattr(llm, "chat_stream", fake_stream, raising=False)
     r = client.post("/api/chapter/selection-ai", json={
         "action": "polish", "selection": SEL, "before": "前", "after": "后",
-        "title": "第1章", "summary": "概要", "key": "bk", "n": 3,
+        "title": "第1章", "summary": "概要", "key": "", "n": 3,
     })
     assert r.status_code == 200
     frames = _frames(r.text)

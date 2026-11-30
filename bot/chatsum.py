@@ -116,7 +116,10 @@ def maybe_compress(pdir: str, history: list, cfg: dict | None = None) -> dict:
     if llm is not None:
         try:
             summary = str(llm.chat([{"role": "user", "content": prompt}], cfg=cfg) or "").strip()
-        except Exception:
+        except Exception as e:
+            from . import providers as _providers
+            if isinstance(e, _providers.ProviderError):
+                raise
             summary = ""
     if not summary:
         # LLM 不可用：确定性兜底摘要（保关键信息不丢）

@@ -290,6 +290,9 @@ def build_bible(llm, material: dict, novel_name: str, form_label: str,
             if log:
                 log("⚠️ 创作圣经生成结果过短，改用原著已有素材作为全局设定")
         except Exception as e:
+            from . import providers as _providers
+            if isinstance(e, _providers.ProviderError):
+                raise
             if log:
                 log(f"⚠️ 创作圣经生成失败（{type(e).__name__}），改用原著已有素材作为全局设定")
     # 兜底：原著已落盘的圣经/人物档案本身就是可靠的全书级事实

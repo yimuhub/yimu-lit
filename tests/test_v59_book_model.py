@@ -797,7 +797,7 @@ def test_pause_then_continue_cancels_pending_pause(client, tmp_path, monkeypatch
         writer.mark_pipeline(KEY, False)
 
 
-def test_status_does_not_let_running_journal_clear_explicit_pause(client, tmp_path, monkeypatch):
+def test_status_keeps_running_while_pause_request_waits_for_thread(client, tmp_path, monkeypatch):
     _mk_novel(tmp_path, monkeypatch)
     proj = appmod._get_project(KEY)
     plan = proj.plan()
@@ -807,7 +807,7 @@ def test_status_does_not_let_running_journal_clear_explicit_pause(client, tmp_pa
     appmod._job_start(KEY, kind="resume", detail="测试运行档案")
     st = client.get("/api/status", params={"key": KEY}).json()
     assert st["paused"] is True and st["pausedReason"] == "pause_requested"
-    assert st["running"] is False
+    assert st["running"] is True
 
 
 def test_resume_failure_restores_pause_and_continue_reports_it(tmp_path, monkeypatch):
@@ -947,7 +947,7 @@ def test_set_image_default_does_not_fill_text_default_slot(client, fake_provider
     assert r.status_code == 200
     body = r.json()
     assert body["kind"] == "image" and body["default_image_provider"] == "prov_img"
-    assert body["default_provider"] == ""
+    assert body["default_provider"] == "prov_a"
 
 
 def test_claim_pipeline_is_atomic():
@@ -1057,3 +1057,31 @@ def test_score_override_never_strips_strict_binding():
     legacy = {"defaults": {"score_provider_id": "prov_a", "score_model": "model-a1"}}
     assert workflow.score_model_cfg(legacy) == {
         "defaults": {"provider_id": "prov_a", "model": "model-a1"}}
+
+
+def test_selection_ai_uses_nonnovel_bound_cfg(client, fake_providers, tmp_path, monkeypatch):
+    pdir = tmp_path / SKEY
+    pdir.mkdir()
+    cfg = {"_provider_id": "prov_b", "_model": "model-b1", "_model_bound": True}
+    (pdir / "剧本计划.json").write_text(json.dumps({"scriptName": "绑定剧", "config": cfg},
+                                                   ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(writer, "PROJECTS_DIR", str(tmp_path))
+    seen = []
+
+    def fake_stream(action, selection, **kwargs):
+        seen.append(kwargs.get("cfg"))
+        return "润色结果"
+
+    monkeypatch.setattr(selection_ai, "run_stream", fake_stream)
+    r = client.post("/api/chapter/selection-ai", json={
+        "action": "polish", "selection": "他推门而入。", "key": SKEY})
+    assert r.status_code == 200 and '"ok": true' in r.text
+    assert seen == [cfg]
+
+
+def test_selection_ai_missing_book_does_not_fall_back(client, fake_providers, monkeypatch):
+    monkeypatch.setattr(selection_ai, "run_stream",
+                        lambda *a, **k: pytest.fail("作品不存在时不得调用模型"))
+    r = client.post("/api/chapter/selection-ai", json={
+        "action": "polish", "selection": "他推门而入。", "key": "missing-book"})
+    assert r.status_code == 404

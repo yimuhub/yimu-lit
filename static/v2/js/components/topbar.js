@@ -84,10 +84,20 @@ function ensureChipSubscription() {
 let modelPainter = null;
 let modelSig = '';
 let modelUnsub = null;
+let globalModelsRef = null;
+let globalChoiceCache = { providerId: '', model: '' };
+
+function cachedGlobalChoice(state) {
+  if (globalModelsRef !== (state.models || null)) {
+    globalModelsRef = state.models || null;
+    globalChoiceCache = globalTextModel(state);
+  }
+  return globalChoiceCache;
+}
 
 function modelChipSig(state) {
   const work = state.work || {};
-  const global = globalTextModel(state);
+  const global = cachedGlobalChoice(state);
   return [
     state.currentKey || '',
     work.model_bound ? 1 : 0,

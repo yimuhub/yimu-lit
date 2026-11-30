@@ -111,18 +111,25 @@ def _gen(stage: str, task: str, cfg: dict, stage_code: str = "planning", max_tok
                                   on_delta=lambda chunk: _steps.emit_delta(_bk, "writer", 0, chunk, title=stage))
             _steps.emit_delta(_bk, "writer", 0, "", done=True, title=stage)
             return out
-    except Exception:
-        pass
+    except Exception as e:
+        from . import providers as _providers
+        if isinstance(e, _providers.ProviderError):
+            raise
     import threading as _th
     result = [""]
+    errors = []
     def _call():
         try:
             result[0] = llm.chat([{"role": "user", "content": task}], cfg=cfg, stage=stage_code, max_tokens=max_tokens) or ""
-        except Exception:
-            pass
+        except Exception as e:
+            errors.append(e)
     t = _th.Thread(target=_call, daemon=True)
     t.start()
     t.join(timeout=180)   # 3 分钟超时
+    if t.is_alive():
+        raise llm.LLMError("论文生成超时（3 分钟），请重试")
+    if errors:
+        raise errors[0]
     return result[0].strip() if isinstance(result[0], str) else ""
 
 

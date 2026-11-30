@@ -23,6 +23,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
 
 from .paths import DATA_ROOT
@@ -35,6 +36,129 @@ STAGING_DIR = os.path.join(DATA_ROOT, "runtime_staging")
 #: 但白名单漏了它，接口层（/api/*）的修复永远到不了已装客户端，每次改
 #: app.py 都被迫重装。launcher._bootstrap_overlay 已验证 overlay 层的 app 可加载。
 WHITELIST = ("bot", "static", "skillkit", "app.py", "VERSION", "config.example.json", "requirements.txt")
+MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+MAX_EXTRACT_BYTES = 512 * 1024 * 1024
+MAX_EXTRACT_FILES = 20000
+
+
+def _safe_target(root: str, relative: str) -> str:
+    root_real = os.path.realpath(root)
+    target = os.path.realpath(os.path.join(root, relative))
+    if os.path.commonpath([root_real, target]) != root_real:
+        raise RuntimeError(f"更新包路径越界：{relative[:120]}")
+    return target
+
+
+def _extract_zip(zf: zipfile.ZipFile, staging: str, whitelist) -> int:
+    """只落白名单普通文件；解压前校验路径、总字节与文件数，绝不 extractall。"""
+    names = [n for n in zf.namelist() if n and not n.endswith("/")]
+    if not names:
+        raise RuntimeError("更新包为空")
+    tops = {n.split("/", 1)[0] for n in names}
+    if len(tops) != 1:
+        raise RuntimeError(f"更新包结构异常：顶层 {len(tops)} 项")
+    top = next(iter(tops)) + "/"
+    selected = []
+    total = 0
+    for info in zf.infolist():
+        name = info.filename
+        if not name.startswith(top) or info.is_dir():
+            continue
+        rel = name[len(top):]
+        if not rel or not any(rel == item or rel.startswith(item + "/") for item in whitelist):
+            continue
+        if os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+            raise RuntimeError(f"更新包路径越界：{rel[:120]}")
+        mode = (info.external_attr >> 16) & 0o170000
+        if mode == 0o120000:
+            raise RuntimeError(f"更新包包含符号链接，已拒绝：{rel[:120]}")
+        _safe_target(staging, rel)
+        total += max(0, info.file_size)
+        if total > MAX_EXTRACT_BYTES:
+            raise RuntimeError("更新包解压后体量异常，已拒绝安装")
+        selected.append((info, rel))
+    if len(selected) > MAX_EXTRACT_FILES:
+        raise RuntimeError("更新包文件数异常，已拒绝安装")
+    written = 0
+    for info, rel in selected:
+        target = _safe_target(staging, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with zf.open(info) as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_EXTRACT_BYTES:
+                    raise RuntimeError("更新包解压后体量异常，已拒绝安装")
+                dst.write(chunk)
+    return len(selected)
+
+
+def extract_zip_bytes(blob: bytes, staging: str, whitelist) -> int:
+    import io
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        return _extract_zip(zf, staging, whitelist)
+
+
+class UpdateRollbackError(RuntimeError):
+    """安装失败且至少一项未能恢复；调用方不得声称已回滚。"""
+
+    def __init__(self, original, failures, backup_dir):
+        self.original = original
+        self.failures = failures
+        self.backup_dir = backup_dir
+        super().__init__(f"回滚未完成：{'；'.join(failures)}；备份在 {backup_dir}")
+
+
+def install_staged(staging: str, root: str, whitelist, backup_dir: str) -> list[str]:
+    """暂存目录 → 安装目录。先完整备份，任一失败即从备份回滚已替换项。"""
+    if os.path.realpath(staging) == os.path.realpath(root):
+        raise RuntimeError("暂存目录不能与安装目录相同")
+    os.makedirs(backup_dir, exist_ok=True)
+    items = [item for item in whitelist if os.path.exists(os.path.join(staging, item))]
+    for item in items:
+        src = os.path.join(root, item)
+        if not os.path.exists(src):
+            continue
+        dst = os.path.join(backup_dir, item)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
+    installed = []
+    try:
+        for item in items:
+            src = os.path.join(staging, item)
+            dst = os.path.join(root, item)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            installed.append(item)
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            os.replace(src, dst)
+    except Exception as exc:
+        failures = []
+        for item in reversed(installed):
+            dst = os.path.join(root, item)
+            try:
+                if os.path.isdir(dst) and not os.path.islink(dst):
+                    shutil.rmtree(dst)
+                elif os.path.lexists(dst):
+                    os.remove(dst)
+                backup = os.path.join(backup_dir, item)
+                if os.path.exists(backup):
+                    if os.path.isdir(backup):
+                        shutil.copytree(backup, dst)
+                    else:
+                        os.makedirs(os.path.dirname(dst), exist_ok=True)
+                        shutil.copy2(backup, dst)
+            except Exception as restore_exc:
+                failures.append(f"{item}: {type(restore_exc).__name__}: {restore_exc}")
+        if failures:
+            raise UpdateRollbackError(exc, failures, backup_dir) from exc
+        raise
+    return installed
 
 
 def overlay_active() -> bool:
@@ -116,38 +240,22 @@ def fetch_latest() -> dict:
 
 def _download(zipball_url: str, dest: str) -> None:
     import urllib.request
+    total = 0
     with urllib.request.urlopen(zipball_url, timeout=120) as resp, open(dest, "wb") as f:
         while True:
             chunk = resp.read(1 << 20)
             if not chunk:
                 break
+            total += len(chunk)
+            if total > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError("更新包超过 512MB，已拒绝下载")
             f.write(chunk)
 
 
 def _extract_whitelist(zip_path: str, staging: str) -> int:
-    """解压白名单路径到 staging（剥掉 zipball 顶层目录前缀）。返回解压文件数。"""
-    n = 0
-    with tempfile.TemporaryDirectory() as tmp:
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(tmp)
-        members = os.listdir(tmp)
-        if len(members) != 1:
-            raise RuntimeError(f"更新包结构异常：顶层 {len(members)} 项")
-        top = os.path.join(tmp, members[0])
-        for name in WHITELIST:
-            src = os.path.join(top, name)
-            if not os.path.exists(src):
-                continue
-            dst = os.path.join(staging, name)
-            if os.path.isdir(src):
-                if os.path.exists(dst):
-                    shutil.rmtree(dst)
-                shutil.copytree(src, dst)
-            else:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copyfile(src, dst)
-            n += 1
-    return n
+    """只解压白名单普通文件到 staging，剥掉 zipball 顶层目录前缀。"""
+    with zipfile.ZipFile(zip_path) as zf:
+        return _extract_zip(zf, staging, WHITELIST)
 
 
 def _validate_staging(staging: str) -> None:
@@ -215,13 +323,37 @@ def desktop_update(cfg=None) -> dict:
             os.remove(tmp_zip)
         except OSError:
             pass
-    # 原子换名：旧 runtime 让位（保留一代便于回滚排查）
-    backup = os.path.join(DATA_ROOT, "runtime_backup")
-    if os.path.exists(backup):
-        shutil.rmtree(backup, ignore_errors=True)
-    if os.path.exists(RUNTIME_DIR):
-        shutil.move(RUNTIME_DIR, backup)
-    shutil.move(STAGING_DIR, RUNTIME_DIR)
+    # 换名式安装：旧 runtime 完整保留；新层入位失败立即回滚。
+    backup = os.path.join(DATA_ROOT, f"runtime_backup_v{latest['remote']}_{int(time.time())}")
+    had_runtime = os.path.exists(RUNTIME_DIR)
+    runtime_moved = False
+    install_started = False
+    try:
+        if had_runtime:
+            shutil.move(RUNTIME_DIR, backup)
+            runtime_moved = True
+        install_started = True
+        shutil.move(STAGING_DIR, RUNTIME_DIR)
+    except Exception as exc:
+        failures = []
+        if install_started and os.path.lexists(RUNTIME_DIR):
+            try:
+                if os.path.isdir(RUNTIME_DIR) and not os.path.islink(RUNTIME_DIR):
+                    shutil.rmtree(RUNTIME_DIR)
+                else:
+                    os.remove(RUNTIME_DIR)
+            except Exception as cleanup_exc:
+                failures.append(f"清理新 runtime: {type(cleanup_exc).__name__}: {cleanup_exc}")
+        if runtime_moved and os.path.exists(backup):
+            try:
+                if os.path.lexists(RUNTIME_DIR):
+                    raise RuntimeError("新 runtime 未能清理，拒绝合并恢复")
+                shutil.move(backup, RUNTIME_DIR)
+            except Exception as restore_exc:
+                failures.append(f"恢复旧 runtime: {type(restore_exc).__name__}: {restore_exc}")
+        if failures:
+            raise UpdateRollbackError(exc, failures, backup) from exc
+        raise
     return {"ok": True, "updated": True, "need_restart": True,
             "from": latest["local"], "to": latest["remote"],
             "msg": f"已更新 v{latest['local']} → v{latest['remote']}（overlay 层），重启进程生效"}

@@ -9,7 +9,6 @@ selection_ai 与 ghost 走 prompts_store 后输出不变、API 契约。
 产出仍会被 purity/闸门拦住（本文件给了确定性证明）。
 所有用例不连网（conftest 已 mock llm）。
 """
-import json
 import os
 import sys
 

@@ -17,7 +17,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from bot import providers, v2api
+from bot import providers, v2api, writer
 from bot.v2api import _plan_view, register_v2_routes
 
 
@@ -45,6 +45,7 @@ def _fast_env(monkeypatch):
     """供应商探测放行 + 把 2s 轮询间隔压到 50ms，测试秒级完成。"""
     monkeypatch.setattr(providers, "usable", lambda: True)
     monkeypatch.setattr(v2api, "_HEARTBEAT_SECS", 0.05)
+    monkeypatch.setattr(writer, "_book_cfg", lambda key: {})
 
 
 # ---------------------------------------------------------------- 任务一：_plan_view 合并

@@ -1,5 +1,4 @@
 """v4.39.0：全书健康流水线——体检、还原、写盘门禁、批量入口统一接入。"""
-import json
 import os
 import threading
 

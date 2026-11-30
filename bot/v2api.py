@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import inspect
 import json
 import os
 import re
@@ -25,6 +26,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .paths import RESOURCE_ROOT as ROOT
+from .safeio import tail_lines
 
 
 def _mod(name: str):
@@ -1504,8 +1506,23 @@ def register_v2_routes(app, get_project, chat_func=None, session_project=None,
             except providers.ProviderError as e:
                 return _bad(str(e))
 
-        # v2.6.0：持久化用户消息到聊天历史
+        # v2.6.0：持久化用户消息到聊天历史；配置严格读取，非小说不得回落小说计划。
+        from bot import writer as _wr
+        _chat_cfg = {}
+        if key:
+            try:
+                _chat_cfg = _wr._book_cfg(key)
+            except FileNotFoundError:
+                return _bad("作品不存在或已被删除", 404)
+            except ValueError as e:
+                return _bad(str(e), 409)
         _chat_proj = get_project(key) if key else None
+        try:
+            _chat_params = inspect.signature(chat_func).parameters.values()
+            _chat_accepts_digest = any(p.name == "digest" or p.kind == inspect.Parameter.VAR_KEYWORD
+                                       for p in _chat_params)
+        except (TypeError, ValueError):
+            _chat_accepts_digest = False
         if _chat_proj:
             _save_chat_msg(_chat_proj, "user", message)
 
@@ -1518,13 +1535,17 @@ def register_v2_routes(app, get_project, chat_func=None, session_project=None,
                 try:
                     _hist = _load_chat_log(_chat_proj, limit=5000)
                     _cres = chatsum.maybe_compress(
-                        _chat_proj.path, _hist,
-                        cfg=(_chat_proj.plan() or {}).get("config") or {}) if _hist else None
+                        _chat_proj.path, _hist, cfg=_chat_cfg) if _hist else None
                     if _cres and _cres.get("compressed"):
                         _digest = _cres["summary"]
                         yield _sse("compressed", {"count": _cres["count"],
                                                   "summary": _cres["summary"]})
-                except Exception:
+                except Exception as e:
+                    from bot import providers as _providers
+                    if isinstance(e, _providers.ProviderError):
+                        yield _sse("error", {"error": str(e)})
+                        yield _sse("done", {"ok": False, "error": str(e), "session_id": sid})
+                        return
                     _digest = None
             yield _sse("start", {"session_id": sid, "ts": int(t0)})
 
@@ -1549,9 +1570,9 @@ def register_v2_routes(app, get_project, chat_func=None, session_project=None,
             def _work():
                 try:
                     # v2.9.0：压缩摘要随调用传入（chat() 支持 digest 参数时）；旧签名自动回退
-                    try:
+                    if _chat_accepts_digest:
                         result = chat_func(sid, message, key, digest=_digest)
-                    except TypeError:
+                    else:
                         result = chat_func(sid, message, key)
                     # v2.8.0：AI 回复落盘移到 worker 线程——原来放在生成器里，
                     # 客户端中途断开（等待期常达几分钟）会取消生成器，落盘被跳过，
@@ -1576,7 +1597,7 @@ def register_v2_routes(app, get_project, chat_func=None, session_project=None,
             # v4.12.2 改读运行日志文件而非内存 events——非小说引擎（children 等）用
             # 自己的 Project 类（无 events 属性共享），writer.Project.events 永远空 → 心跳无进度。
             _log_proj = get_project(key) if key else None
-            _log_idx = 0
+            _log_last = ""
             _log_file = os.path.join(_log_proj.path, "运行日志.txt") if _log_proj else ""
             while not ready.is_set():
                 try:
@@ -1585,9 +1606,9 @@ def register_v2_routes(app, get_project, chat_func=None, session_project=None,
                     pushed_line = ""
                     if _log_file and os.path.exists(_log_file):
                         try:
-                            lines = open(_log_file, encoding="utf-8").read().splitlines()
-                            if len(lines) > _log_idx:
-                                _log_idx = len(lines)
+                            lines = tail_lines(_log_file, 1)
+                            if lines and lines[-1] != _log_last:
+                                _log_last = lines[-1]
                                 pushed_line = lines[-1]
                         except Exception:
                             pass

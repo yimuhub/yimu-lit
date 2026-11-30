@@ -219,8 +219,13 @@ def test_run_raises_llm_error_when_cleaned_empty(monkeypatch):
 # ---------------------------------------------------------------- 路由（scratch FastAPI + webai router）
 
 @pytest.fixture()
-def client(monkeypatch):
+def client(tmp_path, monkeypatch):
     ghost.reset_rate_for_tests()
+    pdir = tmp_path / "bk1"
+    pdir.mkdir()
+    (pdir / "02-写作计划.json").write_text(
+        json.dumps({"novelName": "测试书", "config": {}}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(webai.writer, "PROJECTS_DIR", str(tmp_path))
     app = FastAPI()
     app.include_router(webai.router)
     c = TestClient(app)
@@ -239,9 +244,9 @@ def test_ghost_route_ok(client, monkeypatch):
 
 
 def test_ghost_route_429_with_cooldown_seconds(client):
-    r1 = client.post("/api/ghost", json={"key": "rapid", "text": "他收住了脚步。"})
+    r1 = client.post("/api/ghost", json={"key": "bk1", "text": "他收住了脚步。"})
     assert r1.status_code in (200, 502)          # 首次放行（502=未配模型，与限流无关）
-    r2 = client.post("/api/ghost", json={"key": "rapid", "text": "他收住了脚步。"})
+    r2 = client.post("/api/ghost", json={"key": "bk1", "text": "他收住了脚步。"})
     assert r2.status_code == 429
     payload = r2.json()
     assert "cooldown" in payload and payload["cooldown"] > 0
@@ -305,6 +310,28 @@ def test_quickwrite_route_error_frame_on_failure(client, monkeypatch):
     frames = _frames(r.text)
     assert frames[-1][0] == "done" and frames[-1][1]["ok"] is False
     assert any(e == "error" for e, _ in frames)
+
+
+def test_ghost_missing_book_is_404_without_model_call(client, monkeypatch):
+    monkeypatch.setattr(ghost, "run", lambda *a, **k: pytest.fail("不得静默回落全局模型"))
+    r = client.post("/api/ghost", json={"key": "missing", "text": "正文"})
+    assert r.status_code == 404
+
+
+def test_quickwrite_passes_strict_book_cfg(client, monkeypatch):
+    cfg = {"_provider_id": "prov_b", "_model": "model-b1", "_model_bound": True}
+    plan_path = webai.writer._project_dir("bk1") + "/02-写作计划.json"
+    with open(plan_path, "w", encoding="utf-8") as f:
+        json.dump({"novelName": "测试书", "config": cfg}, f, ensure_ascii=False)
+    seen = []
+
+    def fake_stream(text, **kwargs):
+        seen.append(kwargs.get("cfg"))
+        return "续写结果"
+
+    monkeypatch.setattr(ghost, "run_stream", fake_stream)
+    r = client.post("/api/quickwrite", json={"key": "bk1", "text": "正文"})
+    assert r.status_code == 200 and seen == [cfg]
 
 
 # ---------------------------------------------------------------- 敏感词词库路由

@@ -33,6 +33,7 @@ __pycache__/
 *.pyo
 node_modules/
 .venv/
+.venv.bak-*/
 venv/
 
 # —— 日志 / 临时 / 系统 ——
@@ -68,6 +69,7 @@ pytest-of-*/
 提交规范.md
 升级方案-*.md
 .zcode/
+.v2c/
 dist/
 
 # —— 工具/助手的本地工作目录（记忆、草稿、会话快照，含个人路径）——

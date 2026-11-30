@@ -17,7 +17,6 @@ import threading
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from fastapi import HTTPException
 
 from bot import llm, paths, webflow, writer
 
@@ -213,8 +212,7 @@ def test_expand_via_llm_mock(api, monkeypatch):
         )
 
     monkeypatch.setattr(llm, "chat", fake_chat)
-    r = api.post("/api/flow/expand", json={"key": "书A", "text": "雨夜的钥匙",
-                                           "kind": "note", "count": 3})
+    r = api.post("/api/flow/expand", json={"text": "雨夜的钥匙", "kind": "note", "count": 3})
     assert r.status_code == 200
     d = r.json()
     assert d["ok"] and d["count"] == 3
@@ -280,6 +278,30 @@ def test_expand_kind_alias_and_text_cap(api, monkeypatch):
                  json={"text": "字" * 5000, "kind": "alien"})
     assert r.status_code == 200
     assert len(seen["user"]) < 5000   # 节点内容被截到 MAX_EXPAND_TEXT 内
+
+
+def test_expand_missing_book_does_not_call_model(api, monkeypatch):
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: pytest.fail("不得静默回落全局模型"))
+    r = api.post("/api/flow/expand", json={"key": "missing-book", "text": "想法"})
+    assert r.status_code == 404
+
+
+def test_expand_passes_bound_book_cfg(api, tmp_path, monkeypatch):
+    pdir = tmp_path / "bound-book"
+    pdir.mkdir()
+    cfg = {"_provider_id": "prov_b", "_model": "model-b1", "_model_bound": True}
+    (pdir / "剧本计划.json").write_text(
+        json.dumps({"scriptName": "绑定剧", "config": cfg}, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(writer, "PROJECTS_DIR", str(tmp_path))
+    seen = []
+
+    def fake_chat(messages, **kwargs):
+        seen.append(kwargs.get("cfg"))
+        return json.dumps({"items": [{"title": "想法", "text": "内容"}]}, ensure_ascii=False)
+
+    monkeypatch.setattr(llm, "chat", fake_chat)
+    r = api.post("/api/flow/expand", json={"key": "bound-book", "text": "想法"})
+    assert r.status_code == 200 and seen == [cfg]
 
 
 def test_parse_items_tolerates_loose_json():

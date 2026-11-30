@@ -1023,12 +1023,21 @@ def resume_project(key: str, batch_size=None) -> ScriptProject | None:
     if batch_size is None:
         batch_size = cfg.get("batch_size", "1")
     proj.log(f"▶ 断点恢复：继续写作《{proj.name}》剩余场次…")
+    from bot import writer as _wr
+    ready = _th.Event()
     def _auto():
+        # 先接下外层 claim 的运行位，再让外层收尾；避免两条恢复线之间的空窗。
+        _wr.mark_pipeline(key, True)
+        ready.set()
         try:
             write_scenes(proj, batch_size=batch_size)
         except Exception as e:
             print(f"[bg] 剧本断点恢复写作失败: {e}", flush=True)
+        finally:
+            _wr.mark_pipeline(key, False)
     _th.Thread(target=_auto, daemon=True).start()
+    if not ready.wait(2):
+        raise RuntimeError("剧本恢复线程未能及时接管运行位")
     return proj
 
 

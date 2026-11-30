@@ -120,6 +120,22 @@ def test_heartbeat_while_waiting(patch_chat, monkeypatch):
     assert seen == [("s-hb", "写个开头", None)]
 
 
+def test_stream_does_not_retry_internal_type_error(patch_chat, monkeypatch):
+    monkeypatch.setattr(providers, "usable", lambda: True)
+    calls = []
+
+    def fake_chat(sid, message, key=None, digest=None):
+        calls.append((sid, message, key, digest))
+        raise TypeError("模型内部错误")
+
+    patch_chat(fake_chat)
+    r = client.post(URL, json={"message": "你好", "session_id": "s-type-error"})
+    assert r.status_code == 200
+    done = _frames(r.text)[-1][1]
+    assert done["ok"] is False and "模型内部错误" in done["error"]
+    assert calls == [("s-type-error", "你好", None, None)]
+
+
 def test_stream_remembers_selected_model(patch_chat, monkeypatch):
     monkeypatch.setattr(providers, "usable", lambda: True)
     patch_chat(lambda sid, message, key=None: "收到")

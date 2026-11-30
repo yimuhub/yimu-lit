@@ -1108,6 +1108,10 @@
   gap: 10px;
 }
 
+.pe-section[hidden] {
+  display: none;
+}
+
 .pe-sec-title {
   color: var(--ink-secondary);
   font-size: 12px;

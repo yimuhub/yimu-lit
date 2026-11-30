@@ -8,6 +8,8 @@ import os
 import sys
 import zipfile
 
+import pytest
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
@@ -116,6 +118,65 @@ def test_desktop_update_full_flow(monkeypatch, tmp_path):
     monkeypatch.setattr(updater, "current_version", lambda: "9.9.9")
     r2 = updater.desktop_update()
     assert r2["ok"] and not r2["updated"]
+
+
+def test_desktop_update_restores_runtime_when_install_fails(monkeypatch, tmp_path):
+    zp = _make_zip(tmp_path, version="9.9.9")
+    runtime, staging = tmp_path / "runtime", tmp_path / "staging"
+    runtime.mkdir()
+    (runtime / "VERSION").write_text("4.28.2", encoding="utf-8")
+    monkeypatch.setattr(updater, "fetch_latest", lambda: {
+        "ok": True, "local": "4.28.2", "remote": "9.9.9", "has_update": True,
+        "zipball": "file://" + str(zp)})
+    monkeypatch.setattr(updater, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(updater, "STAGING_DIR", str(staging))
+    monkeypatch.setattr(updater, "DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(updater, "_download", lambda url, dest: open(dest, "wb").write(open(zp, "rb").read()))
+    real_move = updater.shutil.move
+
+    def fail_install(src, dst):
+        if os.fspath(src) == str(staging):
+            raise OSError("install failed")
+        return real_move(src, dst)
+
+    monkeypatch.setattr(updater.shutil, "move", fail_install)
+    with pytest.raises(OSError, match="install failed"):
+        updater.desktop_update()
+    assert (runtime / "VERSION").read_text(encoding="utf-8") == "4.28.2"
+
+
+def test_desktop_update_reports_failed_runtime_restore(monkeypatch, tmp_path):
+    zp = _make_zip(tmp_path, version="9.9.9")
+    runtime, staging = tmp_path / "runtime", tmp_path / "staging"
+    runtime.mkdir()
+    (runtime / "VERSION").write_text("4.28.2", encoding="utf-8")
+    monkeypatch.setattr(updater, "fetch_latest", lambda: {
+        "ok": True, "local": "4.28.2", "remote": "9.9.9", "has_update": True,
+        "zipball": "file://" + str(zp)})
+    monkeypatch.setattr(updater, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(updater, "STAGING_DIR", str(staging))
+    monkeypatch.setattr(updater, "DATA_ROOT", str(tmp_path))
+    monkeypatch.setattr(updater, "_download", lambda url, dest: open(dest, "wb").write(open(zp, "rb").read()))
+    real_move = updater.shutil.move
+
+    def fail_install(src, dst):
+        if os.fspath(src) == str(staging):
+            os.makedirs(dst, exist_ok=True)
+            with open(os.path.join(dst, "partial"), "w", encoding="utf-8") as f:
+                f.write("partial")
+            raise OSError("install failed")
+        return real_move(src, dst)
+
+    def fail_cleanup(*args, **kwargs):
+        raise PermissionError("cleanup denied")
+
+    monkeypatch.setattr(updater.shutil, "move", fail_install)
+    monkeypatch.setattr(updater.shutil, "rmtree", fail_cleanup)
+    with pytest.raises(updater.UpdateRollbackError) as caught:
+        updater.desktop_update()
+    assert "cleanup denied" in str(caught.value)
+    assert (runtime / "partial").exists()
+    assert (tmp_path / os.path.basename(caught.value.backup_dir) / "VERSION").read_text(encoding="utf-8") == "4.28.2"
 
 
 def test_debug_preflight(tmp_path):

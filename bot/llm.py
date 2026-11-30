@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 from .paths import DATA_ROOT
 import httpx
 from . import providers
-from .safeio import atomic_write_json, atomic_write_text, safe_join
+from .safeio import atomic_write_json, atomic_write_text, file_lock, safe_join, tail_lines as _tail_lines
 
 
 def _local_base(base_url: str) -> bool:
@@ -175,7 +175,7 @@ def _trace_call(**rec) -> None:
     rec["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     try:
         line = json.dumps(rec, ensure_ascii=False, sort_keys=True)
-        with _TRACE_LOCK:
+        with _TRACE_LOCK, file_lock(_TRACE_FILE + ".lock"):
             with open(_TRACE_FILE, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
             if os.path.getsize(_TRACE_FILE) > 2_000_000:
@@ -186,9 +186,11 @@ def _trace_call(**rec) -> None:
     except Exception:
         pass
 
+
 def recent_calls(limit: int = 50) -> list[dict]:
+    limit = max(1, min(500, limit))
     try:
-        lines = open(_TRACE_FILE, encoding="utf-8").read().splitlines()[-max(1, min(500, limit)):]
+        lines = _tail_lines(_TRACE_FILE, limit)
     except Exception:
         return []
     out = []

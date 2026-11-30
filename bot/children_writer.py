@@ -124,6 +124,9 @@ def _stage_outline(proj, pdir, cfg, plan, age, ctype):
             "3-6 岁出 2-3 个单元（每个 300-500 字）；7-9 岁出 3-5 个单元（每个 500-800 字）；10-12 岁出 4-6 个单元。只输出 JSON。"}],
             cfg=cfg, stage="planning")
     except Exception as e:
+        from bot import providers as _providers
+        if isinstance(e, _providers.ProviderError):
+            raise
         proj.log(f"⚠️ C1 提纲生成失败，改用单单元兜底：{e}")
         out = {}
     if not isinstance(out, dict) or not out.get("sections"):

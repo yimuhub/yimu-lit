@@ -183,6 +183,7 @@ def test_unbound_direct_message_creates_book_binds_session_and_auto_titles(sandb
     reply2 = appmod.chat(s_key, "进度", None)
     assert seen.get("key") == new_key                  # canonical key 规范化生效
     assert "夜班出租车司机掉的每一个秘密" in reply2
+    assert started == [new_key]                        # 极速定名只启动一次写作
 
 
 def test_unbound_discuss_reply_creates_nothing(sandbox, monkeypatch):
@@ -261,7 +262,7 @@ def test_bound_session_create_book_is_refused(sandbox, monkeypatch):
     monkeypatch.setattr(steps_mod, "emit", lambda *a, **k: None)
     s = {"id": "s0", "state": "attached", "project": bound_key}
     appmod.SESSIONS["s0"] = s
-    proj = appmod._get_project(bound_key)
+    appmod._get_project(bound_key)
 
     before = set(os.listdir(sandbox))
     reply = appmod.chat("s0", "我想再写一本职场小说", bound_key)

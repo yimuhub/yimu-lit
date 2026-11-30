@@ -1,10 +1,7 @@
 """v4.38.2：按字数重写、最新指令取代旧队列、暂停/继续接最新任务。"""
-import json
 import os
 import threading
 import time
-
-import pytest
 
 from bot import chief, journal, tasks, writer
 

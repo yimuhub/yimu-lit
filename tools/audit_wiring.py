@@ -35,7 +35,6 @@ OK, WARN, BAD = "✅", "⚠️ ", "❌"
 API_ONLY = {
     ("GET", "/api/assist/versions"): "副驾版本历史；v2 副驾只走流式，不回查历史（test_v221_assist_routes 守住契约）",
     ("GET", "/api/chapter-steps"): "章节创作档案；v2 由 SSE 实时事件流直出，无需回查",
-    ("GET", "/api/chapter/version"): "单章版本（单数）；v2 一律用 /api/chapter/versions",
     ("GET", "/api/chat/history"): "聊天历史读取；v2 由 /api/state 与 SSE 承载",
     ("GET", "/api/compare"): "两段文本对比；v2 用 /api/chapter/diff",
     ("GET", "/api/canon"): "正典体检（书名承诺/人物登记/对手/章卡，零 token）；运维/脚本体检面，无 UI 入口",
@@ -58,7 +57,6 @@ API_ONLY = {
     ("POST", "/api/plan/replan"): "重新规划；v2 走 /api/plan/multi",
     ("POST", "/api/plan/window"): "规划窗口；v2 尚未接",
     ("POST", "/api/queue/action"): "队列操作；任务队列尚无 UI 入口",
-    ("POST", "/api/restart"): "重启服务；一键升级走 /api/self-update（内部自己重启）",
     ("POST", "/api/script/assist/apply"): "剧本副驾应用；v2 用通用副驾",
     ("POST", "/api/script/assist/restore"): "剧本副驾回滚；同上",
     ("POST", "/api/script/assist/stream"): "剧本副驾流式（兼容入口）；v2 用 /api/assist/stream",
@@ -188,14 +186,26 @@ def backend_routes():
     import app as appmod  # noqa: E402
 
     routes = set()
-    for r in appmod.app.routes:
-        path = getattr(r, "path", None)
+
+    def add_route(path, methods):
         if not path or not path.startswith("/api"):
-            continue
-        for m in getattr(r, "methods", None) or set():
-            if m in ("HEAD", "OPTIONS"):
+            return
+        for method in methods or set():
+            if method not in ("HEAD", "OPTIONS"):
+                routes.add((method, normalize(path)))
+
+    def walk(items):
+        for route in items:
+            original = getattr(route, "original_router", None)
+            if original is not None and hasattr(route, "effective_route_contexts"):
+                for context in route.effective_route_contexts():
+                    concrete = getattr(context, "starlette_route", None) or context.original_route
+                    add_route(getattr(context, "path_format", None) or getattr(concrete, "path", None),
+                              getattr(concrete, "methods", None))
                 continue
-            routes.add((m, normalize(path)))
+            add_route(getattr(route, "path", None), getattr(route, "methods", None))
+
+    walk(appmod.app.routes)
     return routes
 
 

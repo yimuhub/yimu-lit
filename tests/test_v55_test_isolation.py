@@ -24,7 +24,7 @@ from fastapi.testclient import TestClient
 import app as appmod
 from bot import (paths, writer, poetry_writer, prose_writer, script_writer,
                  thesis_writer, children_writer, news_writer, copy_writer,
-                 other_writer, llm, chief)
+                 other_writer, llm)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REAL_PROJECTS = os.path.join(REPO_ROOT, "projects")
@@ -66,7 +66,7 @@ def test_all_engines_projects_dir_under_temp_data_root():
     expected = os.path.join(paths.DATA_ROOT, "projects")
     for mod in (writer, poetry_writer, prose_writer, script_writer, thesis_writer,
                 children_writer, news_writer, copy_writer, other_writer):
-        assert getattr(mod, "PROJECTS_DIR") == expected, f"{mod.__name__}.PROJECTS_DIR 未随数据根隔离"
+        assert mod.PROJECTS_DIR == expected, f"{mod.__name__}.PROJECTS_DIR 未随数据根隔离"
     assert llm._USAGE_GLOBAL.startswith(paths.DATA_ROOT)
     assert llm._TRACE_FILE.startswith(paths.DATA_ROOT)
     assert llm.LLM_ERROR_LOG.startswith(os.path.join(paths.DATA_ROOT, "data"))

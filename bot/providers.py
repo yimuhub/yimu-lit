@@ -367,6 +367,9 @@ def add_provider(payload):
         preset_slug = payload.get("preset")
         preset = next((x for x in PRESETS if x["slug"] == preset_slug), None) if preset_slug else None
 
+        if kind == "image" and preset is not None and not payload.get("base_url"):
+            raise ProviderError("该预设仅提供文本模型；图像模型请选择自定义供应商并填写接口地址")
+
         if preset is not None and not payload.get("base_url"):
             p = {
                 "id": payload.get("id") or _next_id(data, preset["slug"]),
@@ -475,13 +478,13 @@ def update_provider(pid, payload):
 def remove_provider(pid):
     with _LOCK:
         data = load_data()
-        _require_id(data, pid)
+        target = _require_id(data, pid)
         actives = [p for p in data["providers"] if p.get("active") and p["id"] != pid]
-        if not actives and all(p.get("active") for p in data["providers"]):
-            raise ProviderError("不能删除唯一的 active 供应商；请先启用其它供应商")
-        if pid in {p["id"] for p in actives} and not actives:
-            # 删的是默认但不唯一 active：交给 default 兜底
-            pass
+        target_kind = "image" if target.get("kind") == "image" else "text"
+        if target_kind == "text":
+            same_kind = [p for p in actives if p.get("kind") != "image"]
+            if not same_kind:
+                raise ProviderError("不能删除唯一的 active 文本供应商；请先启用或添加文本供应商")
         data["providers"] = [p for p in data["providers"] if p["id"] != pid]
         # v5.9.0 双默认槽：文本默认只回落到剩余 active 文本条目（绝不指到图像条目）；
         # 图像默认回落到剩余 active 图像条目。没有同类条目就置空（对应链路给出引导）。
@@ -568,6 +571,8 @@ def test_provider(pid, probe_chat=True):
     """探活：先拉 /models；不行就用极短 chat（max_tokens=8）探活。返回 {ok, detail}。"""
     data = load_data()
     p = _require_id(data, pid)
+    if p.get("kind") == "image":
+        return test_image_provider(pid)
     key = _resolve_key(p)
     base = p["base_url"].rstrip("/")
     headers = {"Content-Type": "application/json"}
@@ -987,8 +992,11 @@ def save_image_provider(payload) -> dict:
             size = str(payload.get("size") or "").strip()
             name = str(payload.get("name") or "").strip() or "图像供应商"
             raw_id = str(payload.get("id") or "").strip()
-            new_id = raw_id if VALID_SLUG.fullmatch(raw_id) else \
-                _next_id(data, name) if slugify(name) else _next_id(data, "image")
+            if raw_id and not VALID_SLUG.fullmatch(raw_id):
+                raise ProviderError("id 非法（小写字母/数字/中划线）")
+            if raw_id and any(p.get("id") == raw_id for p in data["providers"]):
+                raise ProviderError("id 已被占用：%s" % raw_id)
+            new_id = raw_id or (_next_id(data, name) if slugify(name) else _next_id(data, "image"))
             target = {
                 "id": new_id, "name": name, "kind": "image", "preset": False,
                 "active": True, "local": "127.0.0.1" in base or "localhost" in base,

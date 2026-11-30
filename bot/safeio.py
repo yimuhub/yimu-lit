@@ -6,11 +6,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
 import threading
 import time
+import weakref
 
 
 class UnsafePathError(ValueError):
@@ -122,7 +124,7 @@ def atomic_write_json(path: str, data, **kwargs) -> None:
     atomic_write_text(path, json.dumps(data, **kwargs))
 
 
-_PATH_LOCKS: dict[object, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[object, threading.RLock] = weakref.WeakValueDictionary()
 _PATH_LOCKS_GUARD = threading.Lock()
 
 
@@ -135,6 +137,57 @@ def path_lock(path: str) -> threading.RLock:
         key = os.path.realpath(os.path.abspath(path))
     with _PATH_LOCKS_GUARD:
         return _PATH_LOCKS.setdefault(key, threading.RLock())
+
+
+def tail_lines(path: str, limit: int) -> list[str]:
+    """只读文件末尾足够行，避免调用追踪/章节摘要时反复加载全文件。"""
+    limit = max(1, limit)
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        end = f.tell()
+        size = min(end, 65536)
+        while size:
+            start = end - size
+            f.seek(start)
+            data = f.read(size)
+            if start:
+                boundary = data.find(b"\n")
+                if boundary < 0:
+                    size = min(end, size * 2)
+                    continue
+                data = data[boundary + 1:]
+            lines = data.decode("utf-8", errors="replace").splitlines()
+            if len(lines) >= limit or start == 0:
+                return lines[-limit:]
+            size = min(end, size * 2)
+    return []
+
+
+@contextlib.contextmanager
+def file_lock(path: str):
+    """跨进程文件锁；锁文件独立于被替换的数据文件，避免原子写后锁失效。"""
+    _ensure_dir(os.path.dirname(os.path.abspath(path)))
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 class ProjectPath(os.PathLike):

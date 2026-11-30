@@ -100,12 +100,7 @@ def _chapter_no_of(payload: dict):
 def _book_cfg(key: str) -> dict:
     if not key:
         return {}
-    try:
-        plan = writer._plan_of(writer._project_dir(key))[2]
-        cfg = (plan or {}).get("config") or {}
-        return cfg if isinstance(cfg, dict) else {}
-    except Exception:
-        return {}
+    return writer._book_cfg(key)
 
 
 # ---------------------------------------------------------------- 幽灵字（JSON 短补全）
@@ -122,12 +117,18 @@ def api_ghost(payload: dict):
         return JSONResponse({"error": str(e), "cooldown": e.cooldown}, status_code=429)
     text = _clamp_text(str(payload.get("text") or ""))
     try:
+        cfg = _book_cfg(key)
+    except FileNotFoundError:
+        return JSONResponse({"error": "作品不存在或已被删除"}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
+    try:
         r = ghost.run(text, key=key,
                       title=str(payload.get("title") or ""),
                       summary=str(payload.get("summary") or ""),
                       mode=payload.get("mode") or None,
                       chapter_no=_chapter_no_of(payload),
-                      cfg=_book_cfg(key))
+                      cfg=cfg)
     except llm.LLMError as e:
         return JSONResponse({"error": str(e)}, status_code=502)
     except Exception as e:   # 幽灵字是附加能力：任何异常都转成可读错误，不 500 中断写作台
@@ -152,6 +153,12 @@ async def api_quickwrite(request: Request):
     title = str(payload.get("title") or "")
     summary = str(payload.get("summary") or "")
     chapter_no = _chapter_no_of(payload)
+    try:
+        cfg = _book_cfg(key)
+    except FileNotFoundError:
+        return JSONResponse({"error": "作品不存在或已被删除"}, status_code=404)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=409)
 
     async def gen():
         t0 = time.time()
@@ -162,7 +169,7 @@ async def api_quickwrite(request: Request):
         def _work():
             try:
                 full = ghost.run_stream(text, key=key, title=title, summary=summary,
-                                        chapter_no=chapter_no, cfg=_book_cfg(key),
+                                        chapter_no=chapter_no, cfg=cfg,
                                         on_delta=lambda piece: q.put(("delta", piece)))
                 box.append((True, full))
                 q.put(("done", None))

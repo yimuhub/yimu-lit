@@ -205,7 +205,7 @@ def test_chief_context_injects_real_plan_after_follow(sandbox):
     绝不允许再出现《未命名》空书口径。"""
     chapters = [{"chapterNumber": n, "title": f"第{n}章", "status": "pending", "wordCount": 0}
                 for n in range(1, 46)]
-    pdir = _mk_idea_book(sandbox, chapters=chapters)
+    _mk_idea_book(sandbox, chapters=chapters)
     # 直接走一次改名（等价选名完成）
     orig_start = writer.start_writing
     writer.start_writing = lambda proj, batch_size=None: False
@@ -341,11 +341,11 @@ def test_planning_interrupted_detection(sandbox):
 
 def test_failed_planning_continue_triggers_retry_not_empty_book(sandbox, monkeypatch):
     """规划失败后说「继续」→ 重跑规划；绝不允许《未命名》空书回答。"""
-    pdir = _mk_idea_book(sandbox, meta={"planning_running": False, "error": "524"},
-                         status="failed")
+    _mk_idea_book(sandbox, meta={"planning_running": False, "error": "524"},
+                  status="failed")
     s = {"id": "s0", "state": "attached", "project": OLD_KEY}
     appmod.SESSIONS["s0"] = s
-    proj = appmod._get_project(OLD_KEY)
+    appmod._get_project(OLD_KEY)
     called = []
 
     def fake_retry(key):

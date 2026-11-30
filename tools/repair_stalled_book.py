@@ -476,11 +476,15 @@ def clean_phantoms(root: str, ph: dict | None = None) -> dict:
         new_dir = os.path.join(projects, new_key)
         if not os.path.isdir(old_dir) or not os.path.isdir(new_dir):
             continue
-        merged = w._merge_ghost_history(old_dir, new_dir)
+        try:
+            merged = w._merge_ghost_history(old_dir, new_dir)
+        except Exception as e:
+            result.setdefault("merge_failed", {})[old_key] = str(e)
+            continue
         result["merged"][old_key] = {"into": new_key, "files": merged}
         # v5.9.1：删不掉要留痕——ignore_errors=True 会把权限/占用问题吞成「什么都没发生」
         errors = []
-        shutil.rmtree(old_dir, onexc=lambda fn, p, exc: errors.append(f"{p}: {exc}"))
+        shutil.rmtree(old_dir, onexc=lambda fn, p, exc, errors=errors: errors.append(f"{p}: {exc}"))
         if os.path.isdir(old_dir):
             result.setdefault("remove_failed", {})[old_key] = errors[:5]
         else:
