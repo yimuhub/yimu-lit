@@ -116,6 +116,14 @@ FRONTEND = (
 
 
 def _read(rel):
+    # v5.9.4 拆分后 app.py 是装配器，业务代码在 app_sections/*.py：
+    # 读 "app.py" 时把分片文本一并拼上，源码正则断言对两版布局都成立。
+    if rel == "app.py":
+        import glob
+        parts = [open(rel, encoding="utf-8").read()]
+        for p in sorted(glob.glob("app_sections/*.py")):
+            parts.append(open(p, encoding="utf-8").read())
+        return "\n".join(parts)
     with open(rel, encoding="utf-8") as f:
         return f.read()
 

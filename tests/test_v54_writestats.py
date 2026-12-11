@@ -9,6 +9,7 @@
 5. HTTP 接口：GET /api/writestats、POST session/commit/baseline/goals、
    灵感速记 GET/POST/DELETE 与 #标签 提取、300 字上限。
 """
+import calendar
 import datetime
 import json
 
@@ -228,7 +229,22 @@ def test_api_writestats_report_shape(client, ws_file):
     assert {"manual", "ai", "session", "books"} <= set(d["days"][-1].keys())
     assert {"days", "wrote_today"} <= set(d["streak"].keys())
     assert {"manual", "ai", "monthly_manual", "monthly_ai"} <= set(d["goals"].keys())
-    assert d["month"]["day_count"] == 30   # 2026-11
+    _today = datetime.date.today()
+    _expected_days = calendar.monthrange(_today.year, _today.month)[1]
+    assert d["month"]["day_count"] == _expected_days
+
+
+@pytest.mark.parametrize(("month", "expected"), [
+    ("2026-02", 28),
+    ("2026-11", 30),
+    ("2026-12", 31),
+])
+def test_api_writestats_month_day_count(client, ws_file, month, expected):
+    r = client.get(f"/api/writestats?days=1&month={month}")
+    assert r.status_code == 200
+    d = r.json()
+    assert d["month"]["key"] == month
+    assert d["month"]["day_count"] == expected
 
 
 def test_api_session_commit_flow(client, ws_file):

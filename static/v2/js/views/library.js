@@ -337,9 +337,22 @@ export function renderLibrary(container, ctx) {
     load();
   }
 
+  function localStats(items) {
+    /* 本地搜索/分组后的统计口径：防止顶部卡片仍显示全库数字。 */
+    const qs = items.map((i) => i.quality).filter((q) => q != null);
+    return {
+      count: items.length,
+      total_words: items.reduce((sum, i) => sum + (Number(i.total_words) || 0), 0),
+      passing: items.filter((i) => i.passing === true).length,
+      avg_quality: qs.length
+        ? Math.round((qs.reduce((a, b) => a + Number(b), 0) / qs.length) * 10) / 10
+        : null
+    };
+  }
+
   function paintStats() {
     statsRow.textContent = '';
-    const s = model.stats || {};
+    const s = model.q ? localStats(visibleItems()) : (model.stats || {});
     const cells = [
       ['作品', fmtNum(s.count ?? model.items.length), '部'],
       ['总字数', fmtWords(s.total_words || 0), ''],
@@ -784,9 +797,10 @@ export function renderLibrary(container, ctx) {
     paintList();
   }
 
-  /* 本地搜索防抖：只重画，不发请求。 */
+  /* 本地搜索防抖：重画统计与列表，不发请求。 */
   const runSearch = debounce(() => {
     paintGroupTabs();
+    paintStats();
     paintList();
   }, 140);
 

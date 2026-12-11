@@ -17,6 +17,7 @@ import {
   mockProviders,
   mockModels,
   mockMediums,
+  mockCanvasGraph,
   mockUsage,
   mockSearchHits,
   mockCandidateRef,
@@ -912,6 +913,14 @@ const handlers = [
   ['GET', /^\/api\/queue$/, async () => ({ items: [{ key: DEMO_KEY, chapter: 47, state: 'queued', note: '等待上一章完成' }] })],
 
   ['POST', /^\/api\/queue\/action$/, async () => ({ ok: true })],
+
+  ['GET', /^\/api\/canvas\/graph$/, async () => ({
+    ...clone(mockCanvasGraph),
+    ok: true,
+    mock: true
+  })],
+
+  ['POST', /^\/api\/canvas\/edge$/, async () => ({ ok: true, mock: true })],
 
   ['POST', /^\/api\/chat$/, async (m, opts) => {
     await jitter(500);

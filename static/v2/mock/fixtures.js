@@ -764,89 +764,249 @@ export const mockModels = {
   ]
 };
 
+/* v5.9.3：演示模式文体清单与 bot/medium.py 注册表同步（9 种）。
+   icon 用 v2 SVG 图标名；stages/score_dims 与真实 /api/mediums 保持同一结构。 */
 export const mockMediums = [
   {
     key: 'novel',
     label: '小说',
     icon: 'book',
-    desc: '长篇连载、中篇与短篇集，支持大纲优先与滚动规划。',
+    desc: '长篇连载 / 短篇 / 网文，逐章推进、伏笔回收、连续性核对。',
     dir_prefix: '',
-    pass_line: 85,
+    pass_line: 90,
     stages: [
-      { code: 'premise', name: '立意', desc: '题材、命题与读者承诺' },
-      { code: 'plan', name: '规划', desc: '人物、卷弧章与伏笔' },
-      { code: 'draft', name: '写作', desc: '逐章生成并通过字数门禁' },
-      { code: 'review', name: '审稿', desc: '六维评分与定向重写' }
+      { code: 'P0', name: '规划', desc: '人物档案 / 故事引擎 / 大纲 / 文风基准' },
+      { code: 'P1', name: '黄金三章门', desc: '前 3 章单独过「开篇是否立住」' },
+      { code: 'P2', name: '逐章创作', desc: '写前注入上下文，写后补摘要与线索账本' },
+      { code: 'P3', name: '连续性检查', desc: '伏笔闲置、主角失踪、字数与爽点' },
+      { code: 'P4', name: '五角色审校', desc: 'Architect / Scribe / Editor / Guardian / Curator' },
+      { code: 'P5', name: '百分制质检', desc: '六维加权评分' }
     ],
     score_dims: [
       { name: '结构', weight: 20 },
-      { name: '因果可信', weight: 15 },
-      { name: '人物', weight: 20 },
-      { name: '连续性', weight: 15 },
+      { name: '因果可信', weight: 20 },
+      { name: '人物', weight: 15 },
+      { name: '连续性', weight: 20 },
       { name: '语言', weight: 15 },
-      { name: '读者体验', weight: 15 }
+      { name: '读者体验', weight: 10 }
     ]
   },
   {
     key: 'script',
     label: '剧本',
     icon: 'film',
-    desc: '长片、剧集、短片、舞台与戏曲，按场景与节拍组织。',
+    desc: '电影长片 / 电视剧集 / 短片 / 舞台剧 / 戏曲，真人拍摄，不做 AI 视频。',
     dir_prefix: 's_',
     pass_line: 85,
     stages: [
-      { code: 'premise', name: '戏核', desc: '一句话前提与类型' },
-      { code: 'outline', name: '分场', desc: '幕、场与节拍表' },
-      { code: 'draft', name: '场景', desc: '逐场对白与动作' },
-      { code: 'polish', name: '打磨', desc: '潜台词与节奏' }
+      { code: 'S0', name: '引擎', desc: '核心前提 / 主题 / logline / 故事引擎' },
+      { code: 'S1', name: '人物网与季弧', desc: '主要人物 / 关系网 / 冲突编排' },
+      { code: 'S2', name: '文档', desc: '故事圣经 / 人物小传 / 世界设定' },
+      { code: 'S3', name: '试播结构', desc: '单集结构 / 幕点 / 集尾钩子' },
+      { code: 'S4', name: '分集大纲', desc: '逐集大纲 / 场次清单 / 集数弧线' },
+      { code: 'S5', name: '写作', desc: '按场次写正文，含场景头、动作行、台词' },
+      { code: 'S6', name: '修订', desc: '通读修订 / 删改记录 / 场景级打磨' },
+      { code: 'S7', name: '交付', desc: '定稿导出（按行业格式）' }
     ],
     score_dims: [
+      { name: '前提', weight: 25 },
       { name: '结构', weight: 25 },
-      { name: '冲突', weight: 20 },
       { name: '人物', weight: 20 },
-      { name: '对白', weight: 20 },
-      { name: '可拍性', weight: 15 }
+      { name: '对白', weight: 15 },
+      { name: '格式', weight: 10 },
+      { name: '可行性', weight: 5 }
     ]
   },
   {
     key: 'poetry',
     label: '诗词',
     icon: 'feather',
-    desc: '格律诗、词牌、古风与现代诗，内置平水韵校验。',
+    desc: '近体诗（四体）/ 词（词牌）/ 曲（曲牌）/ 现代诗，附确定性格律校验。',
     dir_prefix: 'p_',
     pass_line: 80,
     stages: [
-      { code: 'premise', name: '立意', desc: '情景与寄托' },
-      { code: 'draft', name: '成篇', desc: '按体式起承转合' },
-      { code: 'check', name: '校验', desc: '格律、韵部与重字' }
+      { code: 'I', name: '释读', desc: '理解题面 / 判定体式 / 情感核心' },
+      { code: 'P', name: '规划', desc: '意象表 / 章法 / 韵部 / 起承转合' },
+      { code: 'C', name: '起草', desc: '按平仄与句读落笔' },
+      { code: 'K', name: '校验', desc: '确定性平仄/押韵/对仗检查' },
+      { code: 'R', name: '评改', desc: '按校验与审美标准改稿' },
+      { code: 'F', name: '定稿', desc: '定稿 + 注释 / 译文' }
     ],
     score_dims: [
-      { name: '格律', weight: 30 },
-      { name: '意象', weight: 25 },
-      { name: '语言', weight: 25 },
-      { name: '立意', weight: 20 }
+      { name: '意象', weight: 30 },
+      { name: '章法', weight: 25 },
+      { name: '声律', weight: 25 },
+      { name: '情感', weight: 20 }
     ]
   },
   {
     key: 'prose',
     label: '散文',
     icon: 'pen',
-    desc: '抒情、叙事、哲理与游记，强调细节与反 AI 腔。',
+    desc: '随笔 / 抒情散文 / 议论 / 叙事散文，四操作：写 / 审 / 改 / 重写。',
     dir_prefix: 'e_',
-    pass_line: 85,
+    pass_line: 80,
     stages: [
-      { code: 'premise', name: '取材', desc: '经验、观察与切口' },
-      { code: 'draft', name: '成文', desc: '细节推进，不点题' },
-      { code: 'scan', name: '去腔', desc: '扫描套话与抽象表达' }
+      { code: 'B', name: '创作简报', desc: '体裁 / 受众 / 语气 / 约束 / 事实清单' },
+      { code: 'S', name: '素材', desc: '素材收集 / 细节库 / 事实核验' },
+      { code: 'D', name: '起草', desc: '先收集实质再落笔，缺事实留缺口标记' },
+      { code: 'A', name: '去味', desc: '表达 / 用笔 / 故事逻辑三层去 AI 腔' },
+      { code: 'P', name: '精修', desc: '结构 / 音律 / 事实 / 语气打磨' },
+      { code: 'F', name: '定稿', desc: '定稿 + 改动说明' }
     ],
     score_dims: [
-      { name: '细节', weight: 30 },
-      { name: '语言', weight: 25 },
-      { name: '结构', weight: 20 },
-      { name: '真诚', weight: 25 }
+      { name: '表达', weight: 30 },
+      { name: '结构', weight: 25 },
+      { name: '真实度', weight: 25 },
+      { name: '音律', weight: 20 }
+    ]
+  },
+  {
+    key: 'thesis',
+    label: '论文',
+    icon: 'file-text',
+    desc: '学术论文：提纲 / 分章撰写 / 引用文献管理 / 降 AIGC 润色。',
+    dir_prefix: 't_',
+    pass_line: 80,
+    stages: [
+      { code: 'T1', name: '提纲', desc: '选题 / 摘要 / 章节结构 / 引用池' },
+      { code: 'T2', name: '撰写', desc: '引言/综述/方法/分析/结论分章撰写' },
+      { code: 'T3', name: '引用', desc: '正文引注 ↔ 文献表一一对应' },
+      { code: 'T4', name: '降味', desc: '句式节奏 / 连接词多样化' },
+      { code: 'T5', name: '定稿', desc: '参考文献定稿 + 查重报告' }
+    ],
+    score_dims: [
+      { name: '学术', weight: 30 },
+      { name: '结构', weight: 25 },
+      { name: '引用', weight: 25 },
+      { name: '表达', weight: 20 }
+    ]
+  },
+  {
+    key: 'children',
+    label: '儿童文学',
+    icon: 'book',
+    desc: '寓言 / 绘本故事 / 儿童科幻 / 科学故事，按年龄段分级创作。',
+    dir_prefix: 'c_',
+    pass_line: 80,
+    stages: [
+      { code: 'C1', name: '选题分级', desc: '年龄段 / 主题 / 价值观红线' },
+      { code: 'C2', name: '故事', desc: '按故事单元创作，语言分级' },
+      { code: 'C3', name: '互动', desc: '亲子问题 / 知识点 / 安全提示' },
+      { code: 'C4', name: '插图', desc: '插图提示词（每单元 2-4 张）' },
+      { code: 'C5', name: '定稿', desc: '定稿 + 朗读适配' }
+    ],
+    score_dims: [
+      { name: '童趣', weight: 30 },
+      { name: '分级', weight: 25 },
+      { name: '正面引导', weight: 25 },
+      { name: '结构', weight: 20 }
+    ]
+  },
+  {
+    key: 'news',
+    label: '新闻稿',
+    icon: 'globe',
+    desc: '产品发布 / 官方公告 / 活动通稿 / 企业动态，倒金字塔结构。',
+    dir_prefix: 'n_',
+    pass_line: 80,
+    stages: [
+      { code: 'N1', name: '素材', desc: '素材与信源整理，5W1H 校验' },
+      { code: 'N2', name: '撰写', desc: '标题/导语/主体/引语/背景' },
+      { code: 'N3', name: '核查', desc: '时间/数字/人名/引语归属一致性' },
+      { code: 'N4', name: '多版本', desc: '通稿版 / 社媒短版 / 标题候选' },
+      { code: 'N5', name: '定稿', desc: '定稿 + 发布清单' }
+    ],
+    score_dims: [
+      { name: '准确', weight: 30 },
+      { name: '结构', weight: 25 },
+      { name: '新闻语体', weight: 25 },
+      { name: '传播力', weight: 20 }
+    ]
+  },
+  {
+    key: 'copy',
+    label: '文案',
+    icon: 'zap',
+    desc: '口播稿 / 种草笔记 / 宣传文案 / 营销文案，钩子库 + 平台适配。',
+    dir_prefix: 'k_',
+    pass_line: 80,
+    stages: [
+      { code: 'K1', name: '需求', desc: '平台 / 受众 / 卖点 / 钩子方向' },
+      { code: 'K2', name: '钩子', desc: '前 3 秒钩子 10 候选' },
+      { code: 'K3', name: '正文', desc: '口播稿（停顿/重音标注）或图文文案' },
+      { code: 'K4', name: '标题', desc: '标题与标签候选' },
+      { code: 'K5', name: '适配', desc: '多平台版本适配 + 定稿' }
+    ],
+    score_dims: [
+      { name: '钩子', weight: 30 },
+      { name: '转化力', weight: 25 },
+      { name: '平台适配', weight: 25 },
+      { name: '表达', weight: 20 }
+    ]
+  },
+  {
+    key: 'other',
+    label: '其他',
+    icon: 'pen',
+    desc: '剧本杀 / 播客脚本 / 课程稿 / 演讲稿 / 拆书稿 / 影评书评。',
+    dir_prefix: 'o_',
+    pass_line: 80,
+    stages: [
+      { code: 'O1', name: '大纲', desc: '选题 / 结构 / 受众' },
+      { code: 'O2', name: '撰写', desc: '按模板分节撰写' },
+      { code: 'O3', name: '打磨', desc: '语感 / 节奏 / 去 AI 腔' },
+      { code: 'O4', name: '定稿', desc: '定稿' }
+    ],
+    score_dims: [
+      { name: '内容', weight: 30 },
+      { name: '结构', weight: 25 },
+      { name: '表达', weight: 25 },
+      { name: '受众', weight: 20 }
     ]
   }
 ];
+
+export const mockCanvasGraph = {
+  ok: true,
+  characters: {
+    nodes: [
+      { id: '许闻', label: '许闻', kind: 'person', weight: 12 },
+      { id: '林白', label: '林白', kind: 'person', weight: 8 },
+      { id: '灯塔值守', label: '灯塔值守', kind: 'person', weight: 5 }
+    ],
+    edges: [
+      { from: '许闻', to: '林白', label: '旧搭档', kind: 'relation' },
+      { from: '许闻', to: '灯塔值守', label: '线索来源', kind: 'relation' },
+      { from: '林白', to: '灯塔值守', label: '同船记录', kind: 'relation' }
+    ]
+  },
+  story: {
+    root: {
+      id: 'root',
+      label: '《白鹭号》',
+      kind: 'root',
+      children: [
+        { id: 'grp-main', label: '主线', kind: 'group', children: [
+          { id: 'main-0', label: '暴雨夜灯塔下的三个证词', kind: 'main' }
+        ] },
+        { id: 'grp-person', label: '人物线', kind: 'group', children: [
+          { id: 'p-许闻', label: '许闻', kind: 'person' },
+          { id: 'p-林白', label: '林白', kind: 'person' }
+        ] },
+        { id: 'grp-branch', label: '支线', kind: 'group', children: [
+          { id: 'x-0', label: '渡轮封闭后的替代航线', kind: 'branch', ch: 3 }
+        ] },
+        { id: 'grp-foreshadow', label: '伏笔', kind: 'group', children: [
+          { id: 'f-0', label: '值守室的第十二秒灯闪', kind: 'foreshadow', ch: 1, status: 'open' },
+          { id: 'f-1', label: '被撕掉一页的航海日志', kind: 'foreshadow', ch: 4, status: 'open' }
+        ] }
+      ]
+    },
+    seq: [['f-0', 'f-1']]
+  },
+  source: { graphFile: true, personCount: 3, edgeCount: 3 }
+};
 
 export const mockUsage = {
   today_tokens: 92400,

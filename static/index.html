@@ -482,12 +482,17 @@ function renderHome(){
   CUR="home";KEY=null;switchView("home","工作台","选择一个创作类型开始");
   $("view").innerHTML=`<div id="welcome">
     <h1>神笔 · <em>文学创作台</em></h1>
-    <p class="lead">四种文体，各自独立流水线：小说逐章推进、剧本面向真人拍摄、诗词带确定性格律校验、散文四操作精修。全部技能内置，直接开写。</p>
+    <p class="lead">9 种文体，各自独立流水线：小说逐章推进、剧本面向真人拍摄、诗词带确定性格律校验、散文四操作精修；论文 / 儿童文学 / 新闻稿 / 文案 / 其他各有专属链路。全部技能内置，直接开写。</p>
     <div class="mgrid">
       <div class="mcard" onclick="openNew('novel')"><div class="mi">📖</div><div class="mt">小说</div><div class="md">长篇连载 / 网文。规划→黄金三章→逐章创作→连续性→审校，自动去 AI 腔。</div></div>
       <div class="mcard" onclick="openNew('script')"><div class="mi">🎬</div><div class="mt">剧本</div><div class="md">电影 / 剧集 / 短片 / 舞台剧 / 戏曲。引擎→人物网→结构→场次。真人拍摄。</div></div>
       <div class="mcard" onclick="openNew('poetry')"><div class="mi">🖋</div><div class="mt">诗词</div><div class="md">近体诗 / 词 / 现代诗。平水韵 105 部格律校验，pass / fail / unclear 三态。</div></div>
       <div class="mcard" onclick="openNew('prose')"><div class="mi">✒️</div><div class="mt">散文</div><div class="md">随笔 / 抒情 / 议论 / 叙事 / 书评 / 特写。B→S→D→A→P→F 六阶段 + 反 AI 腔。</div></div>
+      <div class="mcard" onclick="openNew('thesis')"><div class="mi">🎓</div><div class="mt">论文</div><div class="md">提纲 → 分章撰写 → 引用核查 → 降 AIGC 润色 → 定稿与查重。</div></div>
+      <div class="mcard" onclick="openNew('children')"><div class="mi">🧸</div><div class="mt">儿童文学</div><div class="md">寓言 / 绘本 / 儿童科幻，按年龄段分级并保留互动与安全提示。</div></div>
+      <div class="mcard" onclick="openNew('news')"><div class="mi">📰</div><div class="mt">新闻稿</div><div class="md">产品发布 / 官方公告 / 活动通稿，倒金字塔结构与一致性核查。</div></div>
+      <div class="mcard" onclick="openNew('copy')"><div class="mi">📣</div><div class="mt">文案</div><div class="md">口播稿 / 种草笔记 / 宣传文案，钩子候选与多平台适配。</div></div>
+      <div class="mcard" onclick="openNew('other')"><div class="mi">✍️</div><div class="mt">其他</div><div class="md">剧本杀 / 播客 / 课程稿 / 演讲稿 / 拆书稿 / 影评书评。</div></div>
     </div></div>`;
   loadTasks();
 }

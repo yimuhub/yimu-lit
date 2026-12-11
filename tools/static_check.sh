@@ -39,6 +39,28 @@ else
     echo "✅ Python undefined name: 0  ($PY, pyflakes $PYVER)"
 fi
 
+# ── 2b. app_sections 分片语法编译（v5.9.4 拆分防线；跨分片引用由 pytest 全量兜底）──
+SECOUT="$("$PY" - <<'PYSEC' 2>&1
+import glob, py_compile, sys
+bad = 0
+for p in sorted(glob.glob("app_sections/*.py")):
+    try:
+        py_compile.compile(p, doraise=True)
+    except Exception as e:
+        bad += 1
+        print(f"{p}: {e}")
+sys.exit(1 if bad else 0)
+PYSEC
+)"
+SECRC=$?
+if [ "$SECRC" -eq 0 ]; then
+    echo "✅ app_sections 分片编译: 0 错误"
+else
+    echo "❌ app_sections 分片编译失败："
+    printf '%s\n' "$SECOUT"
+    FAIL=1
+fi
+
 # ── 3. 前端: no-undef ──
 if ! command -v npx >/dev/null 2>&1; then
     echo "❌ 找不到 npx，前端门禁无法执行（不是通过）"

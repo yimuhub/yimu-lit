@@ -17,11 +17,15 @@ from dataclasses import dataclass, field
 
 from . import medium as medium_mod
 
-from .paths import RESOURCE_ROOT as ROOT
+from .paths import RESOURCE_ROOT as ROOT, data as data_path
 SKILLKIT_DIR = os.path.join(ROOT, "skillkit")
 
 # 外部语料挂载目录（默认 gitignore、不随产品分发；放进去的东西不在授权范围内）
 EXTERNAL_DIR = os.path.join(SKILLKIT_DIR, "_external")
+
+# 用户自定义技能统一放「数据根」，避免桌面冻结模式写入只读应用包
+def custom_dir() -> str:
+    return data_path("skillkit", "custom")
 
 _FM_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.S)
 
@@ -175,17 +179,32 @@ def index(rebuild: bool = False) -> list[SkillFile]:
     if _INDEX is not None and not rebuild:
         return _INDEX
     items: list[SkillFile] = []
+    seen_rel: set[str] = set()
     for rel in _iter_md(SKILLKIT_DIR):
         if rel == "README.md":
             continue  # 顶层说明文档不是技能，避免被当成通用技能注入每个阶段
         sf = _load_one(os.path.join(SKILLKIT_DIR, rel), rel)
         if sf:
             items.append(sf)
+            seen_rel.add(sf.relpath)
     if os.path.isdir(EXTERNAL_DIR):
         for rel in _iter_md(EXTERNAL_DIR):
             sf = _load_one(os.path.join(EXTERNAL_DIR, rel), os.path.join("_external", rel), external=True)
             if sf:
                 items.append(sf)
+                seen_rel.add(sf.relpath)
+    # v5.9.3：用户自定义技能在数据根（桌面冻结模式应用包只读）
+    custom_base = custom_dir()
+    shipped_custom = os.path.join(SKILLKIT_DIR, "custom")
+    if os.path.isdir(custom_base) and custom_base != shipped_custom:
+        for rel in _iter_md(custom_base, prefix="custom"):
+            if rel in seen_rel:
+                continue
+            sub = rel[len("custom") + len(os.sep):]
+            sf = _load_one(os.path.join(custom_base, sub), rel)
+            if sf:
+                items.append(sf)
+                seen_rel.add(sf.relpath)
     _INDEX = items
     return items
 
@@ -202,8 +221,17 @@ def read(relpath: str) -> str:
     """读一个技能文件正文（带缓存）。"""
     if relpath in _TEXT_CACHE:
         return _TEXT_CACHE[relpath]
-    base = EXTERNAL_DIR if relpath.startswith("_external" + os.sep) else SKILLKIT_DIR
-    p = os.path.join(base, relpath)
+    if relpath.startswith("_external" + os.sep):
+        base = EXTERNAL_DIR
+        p = os.path.join(base, relpath)
+    elif relpath.startswith("custom" + os.sep):
+        # 数据根优先；开发模式与资源根同目录时同一路径
+        sub = relpath[len("custom") + len(os.sep):]
+        p = os.path.join(custom_dir(), sub)
+        if not os.path.isfile(p):
+            p = os.path.join(SKILLKIT_DIR, relpath)
+    else:
+        p = os.path.join(SKILLKIT_DIR, relpath)
     try:
         with open(p, encoding="utf-8") as f:
             t = f.read()

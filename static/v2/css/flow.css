@@ -85,6 +85,8 @@
   font-size: 13px;
 }
 
+.flow-error[hidden] { display: none; }
+
 .flow-hint {
   font-size: 12px;
   color: var(--ink-caption);

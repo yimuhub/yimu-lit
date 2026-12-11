@@ -23,7 +23,7 @@ def _version() -> str:
 
 
 # 整目录打包（相对 ROOT）
-DIRS = ["bot", "skillkit", "tests", "static", "tools", "samples"]
+DIRS = ["bot", "skillkit", "tests", "static", "tools", "samples", "app_sections"]
 # 单文件
 FILES = ["app.py", "run.py", "requirements.txt", "pyproject.toml",
          "package.json", "LICENSE", "NOTICE.md", "README.md", "VERSION",

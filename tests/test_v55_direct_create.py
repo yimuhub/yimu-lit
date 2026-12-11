@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -132,7 +133,7 @@ def test_unbound_direct_message_creates_book_binds_session_and_auto_titles(sandb
     monkeypatch.setattr(chief_mod, "deliberate", lambda msg, ctx: dict(_CREATE_DECISION))
     monkeypatch.setattr(steps_mod, "emit", lambda *a, **k: None)
 
-    s_key = "sid-dc-create"
+    s_key = "sid-dc-create-" + uuid.uuid4().hex[:8]
     reply = appmod.chat(s_key, IDEA_MSG, None)
 
     # 回复：已建书 + 书名（占位短标题）+ 规划章数 + 下一步动作

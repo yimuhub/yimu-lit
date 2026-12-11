@@ -86,6 +86,8 @@
   font-size: 13px;
 }
 
+.canvas-error[hidden] { display: none; }
+
 .canvas-stage {
   position: relative;
   min-height: 460px;

@@ -5,7 +5,7 @@
 设计：
   1. 优先用 LLM（llm.chat_json）做语义理解——任意自然语言均可解析
   2. LLM 不可用或返回异常时，自动降级到规则匹配
-  3. 规则匹配覆盖全部四种文体（novel/script/poetry/prose）
+  3. 规则匹配覆盖主力文体（novel/script/poetry/prose），其余文体继续由 LLM 语义理解与默认规则兜底
 
 调用入口：
   from bot.nlu import parse_intent
