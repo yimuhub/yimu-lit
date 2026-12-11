@@ -147,7 +147,10 @@ app.include_router(webrank.router)
 #   · 路由装饰器按原顺序注册，OpenAPI 路由集合与拆分前一致。
 # 约定：新增路由放入职责对应的分片；分片间引用符号无需 import。
 # ======================================================================
-_SECTION_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "app_sections")
+# v5.9.3 桌面打包修复：分片是随应用分发的只读资源，必须走 RESOURCE_ROOT。
+# 冻结模式下 __file__ 指向 _MEIPASS 里的 app.pyc，dirname 拿不到资源根；
+# ROOT（bot.paths.RESOURCE_ROOT）在开发/冻结/overlay 三种模式下都指向分片所在目录。
+_SECTION_DIR = os.path.join(ROOT, "app_sections")
 _SECTION_FILES = (
     "01_sessions.py",
     "02_chat_attach.py",

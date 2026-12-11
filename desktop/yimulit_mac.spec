@@ -16,6 +16,9 @@ a = Analysis(
     binaries=wv_bins,
     datas=[
         (os.path.join(ROOT, "static"), "static"),
+        # v5.9.3：app.py 的路由分片是运行时 open() 的只读资源，必须随应用分发，
+        # 否则冻结模式启动时装配器找不到 app_sections/*.py，服务起不来。
+        (os.path.join(ROOT, "app_sections"), "app_sections"),
         (os.path.join(ROOT, "skillkit"), "skillkit"),
         (os.path.join(ROOT, "samples"), "samples"),
         (os.path.join(ROOT, "VERSION"), "."),

@@ -71,6 +71,21 @@ def test_app_routes_survive_assembly():
         assert p in paths, f"路由 {p} 未注册——分片装配顺序被破坏"
 
 
+def test_sections_resolved_via_resource_root_not_file():
+    """冻结（PyInstaller）模式下 __file__ 不在资源根，分片必须走 RESOURCE_ROOT。"""
+    import bot.paths as paths
+    assert app._SECTION_DIR == os.path.join(paths.RESOURCE_ROOT, "app_sections")
+    src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    assert "_SECTION_DIR = os.path.join(ROOT" in src, "分片目录必须从资源根解析"
+
+
+def test_desktop_specs_pack_app_sections():
+    """桌面端两个 spec 必须把分片作为数据文件打进包，否则启动即失败。"""
+    for name in ("yimulit_mac.spec", "yimulit_win.spec"):
+        src = open(os.path.join(ROOT, "desktop", name), encoding="utf-8").read()
+        assert '"app_sections"' in src, f"{name} 的 datas 缺少 app_sections，桌面版会启动失败"
+
+
 def test_build_packs_app_sections():
     src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
     assert '"app_sections"' in src, "build.py DIRS 必须打包 app_sections，否则桌面 zip 缺分片"
